@@ -308,13 +308,70 @@ name: {name}
 description: {description}
 metadata:
   type: {type}
----
+{provenance}---
 
 {body}
 """
 
+# ── Provenance ────────────────────────────────────────────────────────────────
+#
+# Field names and values mirror ai_memory/provenance.py (the Provenance dataclass)
+# exactly, so a file written here round-trips through
+# ai_memory.learn._parse_provenance_frontmatter without a second schema.
+#
+# `provenance:` is a TOP-LEVEL frontmatter key. That parser stops at the first
+# unindented line, so nesting this under `metadata:` would make it invisible.
+#
+# WHY THIS EXISTS: a memory is written by an LLM reading a transcript that may
+# have ingested web pages, and one poisoned write persists across every future
+# session — unlike a prompt injection, which dies with its session. Recording what
+# a memory was distilled from is what makes a bad entry auditable after the fact.
+#
+# Trust is evidence-based and deliberately never "trusted": a session's use of an
+# external-content tool is provable, its *absence* of contamination is not. So a
+# session that fetched external content is "untrusted"; everything else is
+# "unknown" — an honest "not established", not a clean bill of health.
+#
+# Bash and Read are deliberately NOT ingestion signals, despite both carrying
+# untrusted bytes. Measured over 7 days of transcripts: Bash 4417, Read 621
+# against WebFetch 73, WebSearch 38, claude-in-chrome 32. Counting them would mark
+# effectively every memory untrusted, and a flag that is always on carries no
+# information.
+_INGESTION_TOOLS = ("WebFetch", "WebSearch", "mcp__fetch", "mcp__claude-in-chrome__")
 
-def apply_action(action: dict, session_mtime: float | None = None) -> bool:
+
+def ingestion_signals(jsonl_path: Path) -> list[str]:
+    """External-content tools used in this session — evidence for `trust`."""
+    try:
+        raw = jsonl_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return [t for t in _INGESTION_TOOLS if f'"name":"{t}' in raw]
+
+
+def build_provenance(jsonl_path: Path) -> str:
+    """Render the nested `provenance:` frontmatter block for one session."""
+    import datetime as _dt
+
+    signals = ingestion_signals(jsonl_path)
+    lines = [
+        "provenance:",
+        "  source: learner",
+        f"  trust: {'untrusted' if signals else 'unknown'}",
+        f"  session_id: {jsonl_path.stem}",
+        f"  original_source: {jsonl_path}",
+        f"  written_at: {_dt.datetime.now(_dt.timezone.utc).isoformat()}",
+    ]
+    if signals:
+        lines.append(f"  signals: [{', '.join(signals)}]")
+    return "\n".join(lines) + "\n"
+
+
+def apply_action(
+    action: dict,
+    session_mtime: float | None = None,
+    provenance: str = "",
+) -> bool:
     """
     Write or update a memory file. Returns True if a file was written.
 
@@ -350,6 +407,7 @@ def apply_action(action: dict, session_mtime: float | None = None) -> bool:
         name        = action["name"],
         description = action["description"],
         type        = mem_type,
+        provenance  = provenance,
         body        = action["body"].strip(),
     )
 
@@ -374,6 +432,198 @@ def apply_action(action: dict, session_mtime: float | None = None) -> bool:
     target.write_text(content, encoding="utf-8")
     print(f"[distill] {verb}: {filename}")
     return True
+
+
+# ── Retrieve-then-decide ──────────────────────────────────────────────────────
+#
+# WHY: measured 2026-09-13, this distiller had written 141 memories and updated 4.
+# It proposes every action blind to what is already stored, so a finding about an
+# existing subject becomes a second file instead of a correction. The same fact —
+# the trailing-stop suite's size — had five divergent cached copies across
+# CLAUDE.md, ~/trading/CLAUDE.md and three memories, and none was updated as the
+# suite grew. This is the write-path half of that failure.
+#
+# THE GATE IS DERIVED, NOT CHOSEN. Querying all 144 memories by their own
+# `description` on 2026-09-13 (self ranked #1 for 144/144):
+#
+#   same memory (true positive):  min 0.812  med 0.891  max 0.934
+#   best other  (adjacent)     :  med 0.653  p75 0.699  p90 0.740  max 0.841
+#
+# The true-positive row is OPTIMISTIC — a query built from a memory's own
+# description is near-identical text, so a freshly written action scores lower.
+# The trustworthy half is the adjacent row. Hence 0.75 rather than the 0.80 the
+# table superficially favours: adjacent p75 is 0.699, the measured cost is one
+# extra call on 13/144 (9%) of actions, and it leaves headroom under the
+# optimistic floor for paraphrase. Near-misses are logged so the number can be
+# re-derived from real traffic instead of staying a frozen guess.
+MERGE_GATE      = 0.75
+MERGE_NEAR_MISS = 0.65
+
+
+def find_related(action: dict, search_fn=None) -> "tuple[Path, float] | None":
+    """The existing memory this action may be a correction to, or None.
+
+    Only the best non-self candidate is considered: if the closest thing in the
+    corpus is not the same subject, a lower-ranked one will not be either.
+    """
+    if search_fn is None:
+        try:
+            sys.path.insert(0, str(Path(__file__).parent))
+            import search as _search
+            search_fn = _search.search
+        except Exception as e:
+            print(f"[distill] retrieval unavailable ({e}) — creating without a merge check",
+                  file=sys.stderr)
+            return None
+
+    query = f"{action.get('name', '')}. {action.get('description', '')}".strip()
+    try:
+        results = search_fn(query, top_n=3)
+    except Exception as e:
+        print(f"[distill] retrieval failed ({e}) — creating without a merge check", file=sys.stderr)
+        return None
+
+    target = re.sub(r"[^\w\-.]", "_", action.get("filename", ""))
+    if not target.endswith(".md"):
+        target += ".md"
+
+    for score, path, _content in results:
+        path = Path(path)
+        if path.name == target:
+            continue                      # updating its own target is the existing path
+        if score >= MERGE_GATE:
+            return path, score
+        if score >= MERGE_NEAR_MISS:
+            print(f"[distill] merge near-miss {score:.3f} {path.name} "
+                  f"(gate {MERGE_GATE}) — creating as new")
+        return None
+    return None
+
+
+# Concatenated, never .format()ed — memory bodies routinely contain {curly braces}.
+_MERGE_PROMPT_PREFIX = """\
+Decide whether a newly distilled finding CORRECTS an existing memory or is a separate subject.
+
+Answer "update" when the finding concerns the same subject as the existing memory: a newer
+measurement, a corrected value, a resolved state, a material new detail.
+Answer "new" when it is a different subject that merely shares vocabulary.
+
+When "update":
+  - "description" REPLACES the existing memory's one-line description. It loads into every
+    session, so it must be true as of this finding. Under 120 characters, no line breaks.
+  - "observation" is a short markdown fragment appended to the memory as a dated observation.
+    State what was measured or decided. Do NOT restate the memory, and do NOT rewrite its body.
+
+Output ONLY a raw JSON object — no prose, no markdown fence:
+{"verdict": "update" or "new", "description": "...", "observation": "..."}
+
+=== EXISTING MEMORY ===
+"""
+
+
+def decide_merge(existing_content: str, action: dict, call_fn=None) -> "dict | None":
+    """Ask the model whether `action` updates this memory. None on any failure."""
+    prompt = (
+        _MERGE_PROMPT_PREFIX
+        + existing_content.strip()
+        + "\n\n=== NEWLY DISTILLED FINDING ===\n"
+        + f"name: {action.get('name', '')}\n"
+        + f"description: {action.get('description', '')}\n\n"
+        + action.get("body", "").strip() + "\n"
+    )
+
+    for fn in ([call_fn] if call_fn else [_call_claude_max, _call_ollama]):
+        try:
+            raw = fn(prompt)
+        except Exception as e:
+            print(f"[distill] merge decision call failed ({e})", file=sys.stderr)
+            continue
+        try:
+            m = re.search(r"\{.*\}", raw, re.S)
+            data = json.loads(m.group(0) if m else raw)
+        except Exception as e:
+            print(f"[distill] merge decision unparseable ({e}): {raw[:120]!r}", file=sys.stderr)
+            continue
+        if isinstance(data, dict) and data.get("verdict") in ("update", "new"):
+            return data
+    return None
+
+
+def apply_update(
+    path: Path,
+    description: str,
+    observation: str,
+    session_id: str,
+    session_mtime: float | None = None,
+) -> bool:
+    """Append a dated observation and refresh `description:`. Body prose is never rewritten.
+
+    The body is append-only by design: distillation reconstructs text from a lossy,
+    tool-stripped transcript, so exact paths and commands that lived in tool output
+    cannot be regenerated faithfully. The description is replaced because that is the
+    field that loads into every session, and therefore the one that does damage when
+    it goes stale.
+    """
+    content = path.read_text(encoding="utf-8")
+
+    # Re-distilling a session must not append the same observation twice.
+    if session_id and f"session {session_id}" in content:
+        print(f"[distill] Observation from session {session_id} already in {path.name}")
+        return False
+
+    import datetime as _dt
+    date = _dt.datetime.now(_dt.timezone.utc).date().isoformat()
+    block = f"\n## Observed {date} (distilled, session {session_id})\n\n{observation.strip()}\n"
+    new = content.rstrip("\n") + "\n" + block
+
+    if description:
+        one_line = " ".join(description.split())
+        new = re.sub(r"^description:.*$", f"description: {one_line}", new, count=1, flags=re.M)
+
+    # Same hand-edit protection as apply_action: a description swap is a real overwrite.
+    if session_mtime is not None and path.stat().st_mtime > session_mtime:
+        sidecar = path.with_name(path.name + ".suggested")
+        sidecar.write_text(new, encoding="utf-8")
+        print(f"[distill] Skipped update (hand-edited after session): {path.name} "
+              f"→ wrote {sidecar.name} for review")
+        return False
+
+    path.write_text(new, encoding="utf-8")
+    print(f"[distill] Updated (observation appended): {path.name}")
+    return True
+
+
+def handle_action(
+    action: dict,
+    session_mtime: float | None = None,
+    provenance: str = "",
+    session_id: str = "",
+    search_fn=None,
+    call_fn=None,
+) -> str:
+    """Route one distilled action. Returns "updated", "created" or "skipped".
+
+    Every failure in the merge path falls through to creation: this can add
+    updates, it can never lose a memory.
+    """
+    related = find_related(action, search_fn=search_fn)
+    if related is not None:
+        path, score = related
+        try:
+            existing = path.read_text(encoding="utf-8")
+        except OSError as e:
+            print(f"[distill] cannot read merge candidate {path.name} ({e})", file=sys.stderr)
+            existing = None
+        if existing is not None:
+            decision = decide_merge(existing, action, call_fn=call_fn)
+            if decision and decision["verdict"] == "update":
+                print(f"[distill] merge candidate {path.name} ({score:.3f}) → update")
+                if apply_update(path, decision.get("description", ""),
+                                decision.get("observation", ""), session_id, session_mtime):
+                    return "updated"
+                return "skipped"
+
+    return "created" if apply_action(action, session_mtime, provenance) else "skipped"
 
 
 # ── MEMORY.md index ───────────────────────────────────────────────────────────
@@ -428,7 +678,8 @@ def _stale_marker(content: str) -> str:
 
     Three sources, checked in order of authority:
 
-      1. `stale_since:`         written by the state watcher when a fingerprint moves
+      1. `stale_since:`         written by the state watcher when a fingerprint moves;
+                                superseded once `verified:`/`observed:` is later
       2. `decay:` + `observed:` decay classes (never/event/slow/fast/live)
       3. `volatility:`+`verified:`  legacy scheme, still used by memory_audit.py
 
@@ -439,12 +690,14 @@ def _stale_marker(content: str) -> str:
     """
     import datetime as _dt
 
-    m = re.search(r"^\s*stale_since:\s*(\S+)", content, re.M)
-    if m:
-        return f"  **STALE since {m.group(1)[:10]} — re-derive**"
+    # Fields come from the frontmatter only — the block memory_audit.py and memory_mark.py
+    # read — so a `verified:` or `ttl_days:` line quoted in a memory's body cannot change
+    # the marker (found in review, 2026-09-10).
+    end = content.find("\n---", 3) if content.startswith("---") else -1
+    fm = content[:end + 1] if end != -1 else ""
 
-    def _age(field):
-        v = re.search(rf"^\s*{field}:\s*(\S+)", content, re.M)
+    def _when(field):
+        v = re.search(rf"^\s*{field}:\s*(\S+)", fm, re.M)
         if not v:
             return None
         try:
@@ -453,9 +706,26 @@ def _stale_marker(content: str) -> str:
             return None
         if d.tzinfo is None:
             d = d.replace(tzinfo=_dt.timezone.utc)
-        return (_dt.datetime.now(_dt.timezone.utc) - d).days
+        return d
 
-    decay = re.search(r"^\s*decay:\s*(\w+)", content, re.M)
+    def _age(field):
+        d = _when(field)
+        return None if d is None else (_dt.datetime.now(_dt.timezone.utc) - d).days
+
+    # A mark is closed by re-deriving: a `verified:`/`observed:` later than the mark
+    # supersedes it. Until 2026-09-10 only `memory_mark.py --clear` removed a mark and
+    # nothing user-facing said so, while the memory-check skill's remediation ("update
+    # verified:") left the flag in place. A bare date reads as 00:00 UTC, so re-verifying
+    # on the day of the mark keeps the flag — `--clear` covers that case.
+    # memory_mark.py applies the same rule when deciding whether to re-mark.
+    m = re.search(r"^\s*stale_since:\s*(\S+)", fm, re.M)
+    if m:
+        marked = _when("stale_since")
+        confirmed = [d for d in (_when("verified"), _when("observed")) if d]
+        if not (marked and confirmed and max(confirmed) > marked):
+            return f"  **STALE since {m.group(1)[:10]} — re-derive**"
+
+    decay = re.search(r"^\s*decay:\s*(\w+)", fm, re.M)
     if decay:
         cls = decay.group(1).lower()
         if cls == "never":
@@ -470,11 +740,18 @@ def _stale_marker(content: str) -> str:
             return f"  **UNVERIFIED {age}d (ttl {ttl}d)**"
         return ""
 
-    vol = re.search(r"^\s*volatility:\s*(\w+)", content, re.M)
+    vol = re.search(r"^\s*volatility:\s*(\w+)", fm, re.M)
     if vol:
         ttl = {"high": 3, "medium": 7, "low": 30}.get(vol.group(1).lower())
+        # Per-file override, as memory_audit.py applies it — `ttl_days: 0` included, which
+        # the audit treats as "stale after a day". Without it the two disagreed: measured
+        # 2026-09-10, kraken_funded_capital_pnl_baseline (low, ttl_days: 14, 15 days old)
+        # was stale in the audit and unflagged here.
+        override = re.search(r"^\s*ttl_days:\s*[\"']?(\d+)[\"']?\s*$", fm, re.M)
+        if ttl is not None and override:
+            ttl = int(override.group(1))
         age = _age("verified")
-        if ttl and age is not None and age > ttl:
+        if ttl is not None and age is not None and age > ttl:
             return f"  **UNVERIFIED {age}d (ttl {ttl}d)**"
     return ""
 
@@ -599,12 +876,16 @@ def process_session(jsonl_path: Path) -> bool:
         return True
 
     session_mtime = jsonl_path.stat().st_mtime
-    saved = 0
+    provenance = build_provenance(jsonl_path)
+    saved = updated = 0
     for action in actions:
-        if apply_action(action, session_mtime):
+        outcome = handle_action(action, session_mtime, provenance, jsonl_path.stem)
+        if outcome == "created":
             saved += 1
+        elif outcome == "updated":
+            updated += 1
 
-    print(f"[distill] Saved {saved} memory file(s).")
+    print(f"[distill] Saved {saved} memory file(s), updated {updated}.")
     rebuild_index()  # Always rebuild regardless of save count
     return True
 

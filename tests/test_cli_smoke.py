@@ -1054,3 +1054,10 @@ def test_cli_eval_edges_is_a_real_subparser():
     assert ns.func is cli.cmd_eval_edges and ns.args == []
     result = run_cli(["--help"])
     assert "eval-edges" in result.stdout
+
+
+def test_cli_mcp_help():
+    result = run_cli(["mcp", "--help"])
+    assert result.returncode == 0
+    assert "--transport" in result.stdout
+    assert "stdio" in result.stdout and "http" in result.stdout

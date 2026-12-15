@@ -890,7 +890,7 @@ def test_memory_client_write_passes_provenance_to_write_fact():
 
 
 def test_memory_client_write_passes_assistant_to_write_fact():
-    """Private #2: write(assistant=...) must reach write_fact, so the ownership
+    """Review #2: write(assistant=...) must reach write_fact, so the ownership
     guard has a writer identity; the default stays untagged."""
     from unittest.mock import MagicMock, patch
     from ai_memory import MemoryClient

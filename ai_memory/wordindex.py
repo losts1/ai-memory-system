@@ -9,6 +9,9 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 
+from neo4j import Query
+
+from ai_memory._config import get_query_timeout
 from ai_memory.retrieval import _chain, strip_time_suffix
 from ai_memory.retrieval_config import RETRIEVAL_CONFIG_ID
 
@@ -251,12 +254,18 @@ def _percentile(values: list, p: float) -> float:
 
 
 def edge_stats(session) -> dict:
+    # Both reads carry the configured per-query timeout: `ai-memory stats` and the MCP
+    # `stats` tool call this, and an abandoned caller would otherwise hold the session
+    # for as long as the server takes (see ai_memory.graph._q).
     rec = session.run(
-        "OPTIONAL MATCH (c:RetrievalConfig {id: $id}) "
-        "WITH coalesce(c.rule_version, 0) AS rv "
-        "OPTIONAL MATCH ()-[e:RELATED_TO]->() "
-        "WITH rv, count(e) AS edges, sum(CASE WHEN e.rule_version = rv THEN 1 ELSE 0 END) AS edges_current_rule "
-        "RETURN rv AS rule_version, edges, edges_current_rule",
+        Query(
+            "OPTIONAL MATCH (c:RetrievalConfig {id: $id}) "
+            "WITH coalesce(c.rule_version, 0) AS rv "
+            "OPTIONAL MATCH ()-[e:RELATED_TO]->() "
+            "WITH rv, count(e) AS edges, sum(CASE WHEN e.rule_version = rv THEN 1 ELSE 0 END) AS edges_current_rule "
+            "RETURN rv AS rule_version, edges, edges_current_rule",
+            timeout=get_query_timeout(),
+        ),
         id=RETRIEVAL_CONFIG_ID,
     ).single()
     rule_version = int(rec["rule_version"]) if rec and rec["rule_version"] is not None else 0
@@ -265,7 +274,10 @@ def edge_stats(session) -> dict:
     edges_stale_rule = edges - edges_current_rule
 
     degrees = [int(r["degree"]) for r in session.run(
-        "MATCH (f:Fact) RETURN COUNT { (f)-[:RELATED_TO]-() } AS degree"
+        Query(
+            "MATCH (f:Fact) RETURN COUNT { (f)-[:RELATED_TO]-() } AS degree",
+            timeout=get_query_timeout(),
+        )
     )]
     n_facts = len(degrees)
     isolated = sum(1 for d in degrees if d == 0)

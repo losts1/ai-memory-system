@@ -312,6 +312,26 @@ def test_evaluate_exact5_shares_denominator_with_judged_metrics():
     assert pr["exact5"] == pytest.approx(expected)
 
 
+def test_evaluate_unjudged_reasons_tell_empty_pool_from_judge_failure():
+    """review #3 follow-up: both causes land in `unjudged`; `unjudged_reasons` says which."""
+    r = _ranker({"reserve balance guard": ["Reserve Guard"], "grok hybrid floor": ["Floor Fact"]})   # "nothing here" -> []
+
+    def judge(messages):
+        user = messages[1]["content"]
+        if "grok hybrid floor" in user:
+            return "garbage"                                   # judge fails twice on this query
+        names = [line.split("name: ", 1)[1] for line in user.splitlines() if line.startswith("name: ")]
+        return json.dumps([{"name": n, "grade": 2, "why": ""} for n in names])
+
+    res = H.evaluate(GOLDEN, {"r": r}, judge, model="m", cache=None)
+    pr = res["per_ranker"]["r"]
+    assert pr["unjudged_reasons"] == [{"query": "grok hybrid floor", "reason": "judge_failed"},
+                                      {"query": "nothing here", "reason": "pool_empty"}]
+    assert pr["unjudged"] == [u["query"] for u in pr["unjudged_reasons"]]   # the existing list is unchanged
+    assert pr["judged_queries"] == 1
+    assert H.gate(res, res, "r") is False
+
+
 def _canned(exact, ndcg, recall):
     return {"per_ranker": {"r": {"exact5": exact, "ndcg5": ndcg, "recall5": recall, "mrr": 0.5,
                                  "unjudged": [], "judged_queries": 2, "candidates": 4}}, "pool_size": 4}

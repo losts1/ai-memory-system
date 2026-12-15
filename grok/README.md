@@ -53,7 +53,7 @@ Hook commands use `${HOME}/.grok/...`. Do not bake in a specific username.
 The TUI does not import this checkout. `~/.grok/skills/neo4j-memory/` is a
 **copy**. A commit in the repo does nothing until you copy again.
 
-**Root cause (review finding):** an older line here said to redeploy by copying
+**Root cause (review #9):** an older line here said to redeploy by copying
 only `neo4j_memory.py` and `test_neo4j_memory.py` — “no other files need to
 move.” That was false once `SKILL.md` changed (phases 4–5). Operators and
 agents followed it, so live `SKILL.md` stayed on shared-word `organize` /

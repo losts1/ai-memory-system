@@ -222,9 +222,13 @@ def test_edge_stats_degree_query_uses_count_not_size():
         [],
     ])
     W.edge_stats(s)
-    degree_cypher = s.calls[1][0]
+    sent = s.calls[1][0]
+    # edge_stats now wraps its reads in neo4j.Query to carry the per-query timeout;
+    # the Cypher itself is unchanged and is what this test is about.
+    degree_cypher = getattr(sent, "text", sent)
     assert "COUNT {" in degree_cypher
     assert "size((" not in degree_cypher
+    assert getattr(sent, "timeout", None) is not None
 
 
 def test_rebuild_edges_without_numpy_raises(monkeypatch):

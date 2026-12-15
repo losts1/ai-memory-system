@@ -151,10 +151,9 @@ class MemoryClient:
             results = search_faiss(query, workspace=self._workspace, max_results=max_results)
         else:
             from ai_memory import search as _search   # late import keeps monkeypatching simple
-            effective_mode = "hybrid" if graph else mode
             results = _search.search_hybrid(
                 query, workspace=self._workspace, k=max_results, assistant=assistant,
-                space=space, trust=trust_filter, mode=effective_mode, driver=self.driver(),
+                space=space, trust=trust_filter, mode=mode, driver=self.driver(),
             )
         if metadata_only:
             results = [apply_metadata_only(r) for r in results]

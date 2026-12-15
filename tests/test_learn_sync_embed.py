@@ -28,28 +28,11 @@ class _Drv:
     def session(self): return self.s
 
 
-def test_update_neo4j_vector_uses_embed_fact_per_topic():
-    import neo4j_learn_sync as LS
-    s = _Sess([[{"version": 2, "boilerplate": [], "updated_at": None}],
-               [{"name": "A", "summary": "s", "key_points": ["k"], "content": None}], [{"embedded": 1}],
-               [{"name": "B", "summary": "s", "key_points": [], "content": None}], [{"embedded": 0}]])
-    n = LS.update_neo4j_vector([{"name": "A", "key_points": ["k"]}, {"name": "B", "key_points": []}], _Drv(s), embed_fn=lambda t: [0.1] * EMBED_DIM)
-    assert n == 1
-    assert "RetrievalConfig" in s.calls[0][0]
-    assert "CALL {" in s.calls[2][0] and "$cas_summary" in s.calls[2][0] and "$cas_content" in s.calls[2][0]
-    assert not hasattr(LS, "_get_embedding_with_cache")
-
-
-def test_update_neo4j_vector_returns_zero_without_config():
-    import neo4j_learn_sync as LS
-    s = _Sess([[]])
-    assert LS.update_neo4j_vector([{"name": "A"}], _Drv(s), embed_fn=lambda t: [0.1] * EMBED_DIM) == 0
-
-
-def test_sync_text_only_calls_sync_facts_with_embed_fn_none(monkeypatch):
-    """Controller ruling: neo4j_learn_sync must not embed each topic twice — sync_facts
-    (which now embeds by default) is called with embed_fn=None, leaving update_neo4j_vector
-    as the script's single embedding pass."""
+def test_sync_topics_passes_the_embedder_to_sync_facts(monkeypatch):
+    """Spec §4: text and vector land in ONE statement. This replaces the earlier controller
+    ruling (sync_facts(embed_fn=None) then a second update_neo4j_vector/embed_fact pass, two
+    transactions per Fact): sync_facts is now the script's single embedding pass, so the
+    embedder is handed to it and the separate pass is gone — still one embed per topic."""
     import neo4j_learn_sync as LS
     calls = []
 
@@ -57,9 +40,44 @@ def test_sync_text_only_calls_sync_facts_with_embed_fn_none(monkeypatch):
         calls.append({"topics": topics, "assistant": assistant, "embed_fn": embed_fn})
         return len(topics)
 
+    embedder = lambda t: [0.1] * EMBED_DIM
     monkeypatch.setattr(LS, "sync_facts", fake_sync_facts)
-    n = LS._sync_text_only([{"name": "A"}], "Nova")
+    monkeypatch.setattr(LS, "NEO4J_VECTOR_AVAILABLE", True)
+    n = LS._sync_topics([{"name": "A"}], "Nova", embed_fn=embedder)
     assert n == 1
     assert len(calls) == 1
-    assert calls[0]["embed_fn"] is None
+    assert calls[0]["embed_fn"] is embedder
     assert calls[0]["assistant"] == "Nova"
+    assert not hasattr(LS, "update_neo4j_vector") and not hasattr(LS, "_sync_text_only")
+    assert not hasattr(LS, "_get_embedding_with_cache")
+
+
+def test_sync_topics_defaults_to_embed_text(monkeypatch):
+    import neo4j_learn_sync as LS
+    from ai_memory.embed import embed_text
+    seen = []
+    monkeypatch.setattr(LS, "sync_facts", lambda topics, *, assistant=None, embed_fn=None: seen.append(embed_fn) or len(topics))
+    monkeypatch.setattr(LS, "NEO4J_VECTOR_AVAILABLE", True)
+    assert LS._sync_topics([{"name": "A"}], None) == 1
+    assert seen == [embed_text]
+
+
+def test_sync_topics_writes_text_only_without_ollama(monkeypatch):
+    """No ollama package -> the embedder is not tried; the text write still happens."""
+    import neo4j_learn_sync as LS
+    seen = []
+    monkeypatch.setattr(LS, "sync_facts", lambda topics, *, assistant=None, embed_fn=None: seen.append(embed_fn) or len(topics))
+    monkeypatch.setattr(LS, "NEO4J_VECTOR_AVAILABLE", False)
+    assert LS._sync_topics([{"name": "A"}], "Nova", embed_fn=lambda t: [0.1] * EMBED_DIM) == 1
+    assert seen == [None]
+
+
+def test_post_sync_step_has_no_second_embedding_pass(monkeypatch):
+    """_update_indexes_and_optional_extraction must not open a session to embed: with FAISS
+    off and no --extract-params it touches the driver not at all."""
+    import neo4j_learn_sync as LS
+    monkeypatch.setattr(LS, "EMBEDDING_INDEX_AVAILABLE", False)
+    monkeypatch.setattr(LS, "NEO4J_VECTOR_AVAILABLE", True)
+    s = _Sess([])
+    LS._update_indexes_and_optional_extraction([{"name": "A"}], _Drv(s), False)
+    assert s.calls == []

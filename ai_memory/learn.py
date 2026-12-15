@@ -21,10 +21,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Set
 
-from neo4j.exceptions import TransientError
+from neo4j.exceptions import ServiceUnavailable, SessionExpired, TransientError
 
 from ai_memory._config import get_driver
 from ai_memory.embed import build_embed_subquery, embed_params, embed_text, fact_embed_text, text_sha
+from ai_memory.exceptions import Neo4jConnectionError
 from ai_memory.provenance import Provenance
 from ai_memory.retrieval_config import load_retrieval_config
 from ai_memory.wordindex import load_edge_config, maintain_edges_for, tokenize
@@ -378,11 +379,15 @@ def write_fact(
     driver=None,
     workspace=None,
     embed_fn=embed_text,
+    extra_props: "Mapping[str, Any] | None" = None,
 ) -> bool:
     """Write a single Fact node to Neo4j.
 
     ``topic`` must have keys: name, summary, key_points, source_file, created_at.
     An optional ``provenance`` key (Provenance instance) writes provenance_* props.
+    ``extra_props`` (MCP server support) sets additional Fact properties in the same
+    MERGE statement — see ``RESERVED_FACT_PROPS`` / ``_extra_prop_clause`` for the keys
+    it may not set.
 
     Returns True on success, False on any error (including unreachable Neo4j) and
     when the existing Fact of that name is tagged with another ``assistant`` — that
@@ -395,7 +400,8 @@ def write_fact(
         with driver.session() as session:
             cfg = _load_cfg(session)
             embed, tokens = _prepare_embed(session, topic, cfg, embed_fn)
-            result = session.execute_write(_sync_fact_tx, topic, assistant, embed=embed, tokens=tokens)
+            result = session.execute_write(_sync_fact_tx, topic, assistant,
+                                           embed=embed, tokens=tokens, extra_props=extra_props)
             if result:
                 maintain_edges_after_write(session, topic['name'])
             return bool(result)
@@ -406,13 +412,78 @@ def write_fact(
             driver.close()
 
 
-def _load_cfg(session):
-    """RetrievalConfig or None; a writer that cannot read it stores text and skips the vector (§4)."""
+def write_fact_status(
+    topic: dict,
+    *,
+    assistant: "str | None" = None,
+    provenance: "Provenance | None" = None,
+    extra_props: "Mapping[str, Any] | None" = None,
+    driver=None,
+    workspace=None,
+    embed_fn=embed_text,
+) -> dict:
+    """Write one Fact and report *why* it did or did not land.
+
+    ``write_fact`` returns a bool that cannot separate an ownership refusal from a
+    Bolt outage from a bug (spec §4.1). This returns
+    ``{"status": ..., "reason": ...}`` with status one of:
+
+      written         the Fact was merged
+      owner_conflict  an existing Fact of that name is tagged with another mind
+      unreachable     Neo4j could not be reached
+      error           anything else (including a transaction that returned False)
+
+    ``provenance``, when given, is set on a copy of ``topic`` under the existing
+    ``topic['provenance']`` key; the caller's dict is not mutated. Ownership uses the
+    library rule (``owner_blocks_write``): an untagged Fact is claimable. Callers that
+    need the stricter rule (untagged also refused) must check before calling.
+    """
+    if provenance is not None:
+        topic = dict(topic, provenance=provenance)
+    owns_driver = driver is None
     try:
-        return load_retrieval_config(session)
+        if owns_driver:
+            driver = get_driver(workspace)
+        with driver.session() as session:
+            existing = session.run(_OWNER_READ, name=topic['name']).single()
+            owner = existing.get("owner") if existing is not None else None
+            blocked = owner_blocks_write(owner, assistant)
+            if blocked:
+                refuse_owner_conflict(topic['name'], owner, assistant)
+                return {"status": "owner_conflict", "reason": blocked}
+            cfg = _load_cfg(session)
+            embed, tokens = _prepare_embed(session, topic, cfg, embed_fn)
+            result = session.execute_write(_sync_fact_tx, topic, assistant,
+                                           embed=embed, tokens=tokens, extra_props=extra_props)
+            if not result:
+                return {"status": "error", "reason": "write transaction refused the Fact"}
+            maintain_edges_after_write(session, topic['name'])
+            return {"status": "written", "reason": None}
+    except (Neo4jConnectionError, ServiceUnavailable, SessionExpired) as e:
+        return {"status": "unreachable", "reason": f"{e.__class__.__name__}: {e}"}
+    except Exception as e:  # noqa: BLE001 — the tool surface must never raise
+        log.warning("write_fact_status failed for %r: %s", topic.get("name"), e)
+        return {"status": "error", "reason": f"{e.__class__.__name__}: {e}"}
+    finally:
+        if owns_driver and driver is not None:
+            try:
+                driver.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _load_cfg(session, *, warn_missing=False):
+    """RetrievalConfig or None; a writer that cannot read it stores text and skips the vector (§4).
+    `warn_missing` says so when none has been published — for a batch writer that meant to embed."""
+    try:
+        cfg = load_retrieval_config(session)
     except Exception as e:  # noqa: BLE001
         print(f"RetrievalConfig unavailable ({e}); writing text without embedding", file=sys.stderr)
         return None
+    if cfg is None and warn_missing:
+        print("RetrievalConfig missing; writing text without embedding (run ai-memory embed --all)",
+              file=sys.stderr)
+    return cfg
 
 
 def _load_edge_cfg(session):
@@ -450,8 +521,8 @@ def _prepare_embed(session, topic, cfg, embed_fn):
     Tokens follow `cfg`, not `embed_fn`: whenever a RetrievalConfig is available, tokens are
     computed from the full prepared text (name + summary + key_points + the Fact's existing
     `content`, with real boilerplate stripped) — matching rebuild_edges' fact_embed_text(...)
-    exactly — even when `embed_fn` is None (the scripts/rlm/neo4j_learn_sync.py production path,
-    which embeds separately itself). Only a missing `cfg` falls back to empty boilerplate with
+    exactly — even when `embed_fn` is None (scripts/rlm/neo4j_learn_sync.py passes None when
+    the ollama package is absent). Only a missing `cfg` falls back to empty boilerplate with
     no `content` read (there is nothing to strip boilerplate against, and no config version to
     validate a CAS write with anyway).
 
@@ -475,6 +546,30 @@ def _prepare_embed(session, topic, cfg, embed_fn):
 
 
 _OWNER_READ = "OPTIONAL MATCH (f:Fact {name: $name}) RETURN f.assistant AS owner"
+
+RESERVED_FACT_PROPS = frozenset({
+    "name", "summary", "key_points", "source_file", "created_at", "updated_at",
+    "assistant", "content", "embedding", "embedding_prev", "embedding_dim",
+    "embedding_text_sha", "embedding_model", "boilerplate_version", "status", "space",
+})
+_EXTRA_PROP_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _extra_prop_clause(extra_props) -> "tuple[str, dict]":
+    """SET fragment + params for `extra_props`, refusing anything that could shadow a
+    standard Fact field or inject Cypher. Keys must be plain identifiers; `provenance_*`
+    is reserved for the Provenance block."""
+    if not extra_props:
+        return "", {}
+    clause, params = "", {}
+    for key, value in extra_props.items():
+        if not isinstance(key, str) or not _EXTRA_PROP_KEY.match(key):
+            raise ValueError(f"extra_props key {key!r} is not a plain identifier")
+        if key in RESERVED_FACT_PROPS or key.startswith("provenance_"):
+            raise ValueError(f"extra_props key {key!r} is reserved")
+        clause += f", f.{key} = $xp_{key}"
+        params[f"xp_{key}"] = value
+    return clause, params
 
 
 def owner_blocks_write(owner, writer: "str | None") -> "str | None":
@@ -504,17 +599,21 @@ def refuse_owner_conflict(name: str, owner, writer: "str | None") -> None:
 
 
 def _sync_fact_tx(tx, topic: dict, assistant: "str | None" = None, *, embed: "dict | None" = None,
-                  tokens=None) -> bool:
+                  tokens=None, extra_props=None) -> bool:
     """Transaction: MERGE a Fact node + Word index edges; when `embed` (built by `_prepare_embed`
     outside this transaction) is provided, the same statement sets the vector and its provenance
     (CAS on `content`, the one text field this writer does not own — spec §4). `tokens` (also
     from `_prepare_embed`) replaces the old name-only word list; when omitted (direct callers),
-    falls back to `extract_words(topic['name'])`.
+    falls back to `extract_words(topic['name'])`. `extra_props` (MCP server support) is set in
+    the same MERGE statement, after the standard fields and provenance block — see
+    `_extra_prop_clause`, which validates the keys and raises ValueError on a bad one.
 
     Reads the existing Fact's `assistant` first, in the same transaction, and refuses
     the whole write when it is another mind's (`owner_blocks_write`) — MERGE-by-name is
     an in-place overwrite, and no library writer may silently clobber Nova/Weft content.
-    A refused Fact returns False, so callers neither count it nor maintain its edges."""
+    A refused Fact returns False, so callers neither count it nor maintain its edges.
+    A failed run is reported on stderr and re-raised, so the managed transaction rolls back."""
+    xp_clause, xp_params = _extra_prop_clause(extra_props)
     try:
         existing = tx.run(_OWNER_READ, name=topic['name']).single()
         owner = existing.get("owner") if existing is not None else None
@@ -528,6 +627,7 @@ def _sync_fact_tx(tx, topic: dict, assistant: "str | None" = None, *, embed: "di
             'key_points': topic['key_points'],
             'source_file': topic['source_file'],
             'created_at': topic['created_at'],
+            'words': words,
         }
         set_clause = """
             SET f.summary = $summary,
@@ -548,6 +648,8 @@ def _sync_fact_tx(tx, topic: dict, assistant: "str | None" = None, *, embed: "di
                 param_key = f'prov_{f.name}'
                 set_clause += f', f.provenance_{f.name} = ${param_key}'
                 params[param_key] = prov_dict.get(f.name)  # None for cleared fields
+        set_clause += xp_clause
+        params.update(xp_params)
         embed_block, embed_return = "", ""
         if embed is not None:
             embed_block = "WITH DISTINCT f\n" + build_embed_subquery(["content"]) + "\n"
@@ -559,7 +661,8 @@ def _sync_fact_tx(tx, topic: dict, assistant: "str | None" = None, *, embed: "di
             WITH f
             OPTIONAL MATCH (f)-[old:HAS_WORD]->(:Word)
             DELETE old
-            WITH f
+            WITH DISTINCT f
+            FOREACH (word IN $words | MERGE (w:Word {{text: word}}) MERGE (f)-[:HAS_WORD]->(w))
             MERGE (s:Source {{name: $source_file}})
             MERGE (f)-[:FROM_SOURCE]->(s)
             {embed_block}RETURN f.name AS name{embed_return}
@@ -571,19 +674,12 @@ def _sync_fact_tx(tx, topic: dict, assistant: "str | None" = None, *, embed: "di
                 MERGE (a:Assistant {id: $assistant})
                 ON CREATE SET a.name = $assistant, a.created_at = datetime()
             """, assistant=assistant)
-        if words:
-            tx.run("""
-                MATCH (f:Fact {name: $name})
-                UNWIND $words AS word
-                MERGE (w:Word {text: word})
-                MERGE (f)-[:HAS_WORD]->(w)
-            """, name=topic['name'], words=words)
         return True
     except TransientError:
         raise                      # let execute_write's managed retry handle deadlocks / leader switches
     except Exception as e:
         print(f"Error syncing topic '{topic.get('name', 'unknown')}': {e}", file=sys.stderr)
-        return False
+        raise                      # never return normally after a failed run: execute_write would try to commit
 
 
 def sync_facts(
@@ -614,7 +710,7 @@ def sync_facts(
                 "CREATE CONSTRAINT word_text_unique IF NOT EXISTS "
                 "FOR (w:Word) REQUIRE w.text IS UNIQUE"
             )
-            cfg = _load_cfg(session)
+            cfg = _load_cfg(session, warn_missing=embed_fn is not None)
             edge_cfg = _load_edge_cfg(session)
             for topic in topics:
                 embed, tokens = _prepare_embed(session, topic, cfg, embed_fn)

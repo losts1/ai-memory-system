@@ -351,8 +351,8 @@ def test_prepare_embed_returns_none_without_cfg():
 
 
 def test_prepare_embed_without_embed_fn_still_tokenises_with_cfg_and_content():
-    """F4: cfg present but embed_fn=None (the scripts/rlm/neo4j_learn_sync.py path, which
-    embeds separately itself) -> no vector, but tokens must still follow cfg.boilerplate
+    """F4: cfg present but embed_fn=None (scripts/rlm/neo4j_learn_sync.py without the
+    ollama package) -> no vector, but tokens must still follow cfg.boilerplate
     and the Fact's existing `content` — not silently degrade to name/summary/key_points
     only, as if no config were available at all."""
     from ai_memory.learn import _prepare_embed
@@ -368,12 +368,12 @@ def test_sync_fact_tx_uses_prepared_embed_with_no_read_call():
     from ai_memory.learn import _prepare_embed, _sync_fact_tx
     embed, tokens = _prepare_embed(_Tx([[{"content": "existing body"}]]), TOPIC, CFG, lambda t: [0.1] * EMBED_DIM)
     assert tokens                                   # non-empty, drawn from the full prepared text
-    tx = _Tx([[{"owner": None}], [{"name": "T", "embedded": 1}], []])
+    tx = _Tx([[{"owner": None}], [{"name": "T", "embedded": 1}]])
     ok = _sync_fact_tx(tx, TOPIC, None, embed=embed, tokens=tokens)
     assert ok
-    # ownership read (review #2) + main write + words UNWIND; no *content* read —
-    # the embed params were prepared outside the transaction.
-    assert len(tx.calls) == 3
+    # ownership read (review #2) + ONE write statement carrying text, Word index and
+    # vector; no *content* read — the embed params were prepared outside the transaction.
+    assert len(tx.calls) == 2
     assert "RETURN f.assistant AS owner" in tx.calls[0][0]
     merge_q, params = tx.calls[1]
     assert "MERGE (f:Fact {name: $name})" in merge_q and "WITH DISTINCT f\nCALL {" in merge_q
@@ -381,9 +381,11 @@ def test_sync_fact_tx_uses_prepared_embed_with_no_read_call():
     assert params["cas_content"] == "existing body"
     assert params["embedding_text_sha"] == embed["embedding_text_sha"] and params["boilerplate_version"] == 3
     assert "RETURN f.name as name, embedded" in merge_q or "RETURN f.name AS name, embedded" in merge_q
-    words_q, words_params = tx.calls[2]
-    assert "UNWIND $words AS word" in words_q
-    assert words_params["words"] == tokens
+    # the HAS_WORD block is folded into the same statement (as scripts/neo4j_sync.py does):
+    # old edges deleted, rows collapsed, then the new words merged — before the embed subquery.
+    assert "FOREACH (word IN $words | MERGE (w:Word {text: word}) MERGE (f)-[:HAS_WORD]->(w))" in merge_q
+    assert merge_q.index("DELETE old") < merge_q.index("WITH DISTINCT f") < merge_q.index("FOREACH (word IN $words") < merge_q.index("CALL {")
+    assert params["words"] == tokens
 
 
 def test_sync_fact_tx_without_embed_writes_text_only():
@@ -392,6 +394,28 @@ def test_sync_fact_tx_without_embed_writes_text_only():
     assert _sync_fact_tx(tx, TOPIC, None, embed=None)
     # ownership read (review #2) + main write, no embed subquery
     assert "CALL {" not in tx.calls[1][0] and len(tx.calls) == 2
+    # no tokens passed (direct caller) -> the name-only fallback still rides in the one statement
+    from ai_memory.learn import extract_words
+    assert "FOREACH (word IN $words" in tx.calls[1][0]
+    assert tx.calls[1][1]["words"] == extract_words(TOPIC["name"])
+
+
+def test_sync_fact_tx_reraises_after_a_failed_run(capsys):
+    """A failed tx.run must not end in a normal `return False`: execute_write would then try
+    to commit whatever the earlier statements wrote. The error is reported and re-raised."""
+    import pytest
+    from ai_memory.learn import _sync_fact_tx
+
+    class Tx(_Tx):
+        def run(self, q, **params):
+            if "MERGE (a:Assistant" in q:
+                raise RuntimeError("boom")
+            return super().run(q, **params)
+
+    tx = Tx([[{"owner": None}], [{"name": "T"}]])
+    with pytest.raises(RuntimeError, match="boom"):
+        _sync_fact_tx(tx, TOPIC, "Claude", embed=None)
+    assert "Error syncing topic 'T': boom" in capsys.readouterr().err
 
 
 def test_sync_facts_loads_config_once_and_passes_embed_fn(monkeypatch):
@@ -425,6 +449,24 @@ def test_sync_facts_loads_config_once_and_passes_embed_fn(monkeypatch):
     assert seen["tx_embeds"] == [None, None]        # embed_fn returns None -> no vector prepared
 
 
+def test_sync_facts_warns_once_when_no_retrieval_config_is_published(monkeypatch, capsys):
+    """A batch that meant to embed says so when no RetrievalConfig exists (text is still written);
+    a text-only caller (embed_fn=None) is not told about a config it never needed."""
+    import ai_memory.learn as L
+    class Sess:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def run(self, q, **kw): return _Res([])     # no RetrievalConfig, no edge layer
+        def execute_write(self, fn, *a, **kw): return True
+    class Drv:
+        def session(self): return Sess()
+        def close(self): pass
+    monkeypatch.setattr(L, "get_driver", lambda ws=None: Drv())
+    for embed_fn, warnings in ((lambda t: [0.1], 1), (None, 0)):
+        assert L.sync_facts([TOPIC, dict(TOPIC, name="U")], embed_fn=embed_fn) == 2
+        assert capsys.readouterr().err.count("RetrievalConfig missing; writing text without embedding") == warnings
+
+
 def test_sync_facts_runs_edge_maintenance_per_topic_when_edge_cfg_available(monkeypatch):
     """sync_facts calls maintain_edges_for once per successfully-synced topic when
     load_edge_config returns a config, and skips it entirely when it returns None."""
@@ -451,8 +493,8 @@ def test_sync_facts_runs_edge_maintenance_per_topic_when_edge_cfg_available(monk
 
 
 def test_sync_facts_tokenises_with_config_boilerplate_and_content_even_when_embed_fn_none(monkeypatch):
-    """F4: with embed_fn=None (the scripts/rlm/neo4j_learn_sync.py production path — it
-    embeds separately itself), tokens must still follow the RetrievalConfig (real
+    """F4: with embed_fn=None (scripts/rlm/neo4j_learn_sync.py without the ollama
+    package), tokens must still follow the RetrievalConfig (real
     boilerplate stripping, real existing `content`) rather than silently falling back
     to name/summary/key_points-only text with no boilerplate stripping."""
     import ai_memory.learn as L
@@ -488,7 +530,7 @@ def test_sync_facts_tokenises_with_config_boilerplate_and_content_even_when_embe
 
 
 # ---------------------------------------------------------------------------
-# Private #2 — a library writer must not clobber another mind's Fact
+# Review #2 — a library writer must not clobber another mind's Fact
 #
 # Rule (mirrors the grok client's _owner_blocks_write, with one relaxation):
 # a tagged Fact may only be updated by its own mind; an untagged Fact is the
@@ -573,3 +615,101 @@ def test_maintain_edges_after_write_is_public_with_legacy_alias():
     import ai_memory.learn as L
     assert hasattr(L, "maintain_edges_after_write")
     assert L._maintain_edges is L.maintain_edges_after_write
+
+
+# --- extra_props + write_fact_status (MCP server support) -------------------
+
+def test_sync_fact_tx_sets_extra_props_in_the_same_statement():
+    import ai_memory.learn as L
+    tx = _Tx([[{"owner": None}], [{"name": "T"}], [], []])
+    ok = L._sync_fact_tx(tx, TOPIC, "Claude", extra_props={"guard_score": 12, "guard_signals": ["none"]})
+    assert ok is True
+    merge_q, merge_params = tx.calls[1]
+    assert "MERGE (f:Fact {name: $name})" in merge_q
+    assert "f.guard_score = $xp_guard_score" in merge_q
+    assert "f.guard_signals = $xp_guard_signals" in merge_q
+    assert merge_params["xp_guard_score"] == 12
+    assert merge_params["xp_guard_signals"] == ["none"]
+
+
+def test_sync_fact_tx_refuses_extra_props_that_shadow_standard_fields():
+    import ai_memory.learn as L
+    import pytest
+    for bad in ("summary", "name", "assistant", "provenance_trust", "embedding", "content"):
+        tx = _Tx([[{"owner": None}]])
+        with pytest.raises(ValueError, match="reserved"):
+            L._sync_fact_tx(tx, TOPIC, "Claude", extra_props={bad: 1})
+
+
+def test_sync_fact_tx_refuses_non_identifier_extra_prop_keys():
+    import ai_memory.learn as L
+    import pytest
+    tx = _Tx([[{"owner": None}]])
+    with pytest.raises(ValueError, match="identifier"):
+        L._sync_fact_tx(tx, TOPIC, "Claude", extra_props={"f.summary = 1 //": 1})
+
+
+def _status_driver(monkeypatch, *, owner, tx_result=True, raises=None):
+    """Fake driver whose session answers the owner read and execute_write."""
+    import ai_memory.learn as L
+
+    class Sess:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def run(self, q, **params):
+            if raises is not None and "RETURN f.assistant AS owner" in q:
+                raise raises
+            if "RETURN f.assistant AS owner" in q:
+                return _Res([{"owner": owner}])
+            if "AS version" in q or "boilerplate" in q:
+                return _Res([])
+            return _Res([])
+
+        def execute_write(self, fn, *a, **kw):
+            return tx_result
+
+    class Drv:
+        def session(self): return Sess()
+        def close(self): pass
+
+    monkeypatch.setattr(L, "get_driver", lambda ws=None: Drv())
+    monkeypatch.setattr(L, "maintain_edges_after_write", lambda session, name: None)
+    return Drv()
+
+
+def test_write_fact_status_written(monkeypatch):
+    import ai_memory.learn as L
+    _status_driver(monkeypatch, owner=None)
+    assert L.write_fact_status(dict(TOPIC), assistant="Claude") == {"status": "written", "reason": None}
+
+
+def test_write_fact_status_owner_conflict(monkeypatch):
+    import ai_memory.learn as L
+    _status_driver(monkeypatch, owner="Nova")
+    out = L.write_fact_status(dict(TOPIC), assistant="Claude")
+    assert out["status"] == "owner_conflict"
+    assert "Nova" in out["reason"]
+
+
+def test_write_fact_status_unreachable(monkeypatch):
+    import ai_memory.learn as L
+    from neo4j.exceptions import ServiceUnavailable
+    _status_driver(monkeypatch, owner=None, raises=ServiceUnavailable("down"))
+    out = L.write_fact_status(dict(TOPIC), assistant="Claude")
+    assert out["status"] == "unreachable"
+
+
+def test_write_fact_status_error_when_tx_returns_false(monkeypatch):
+    import ai_memory.learn as L
+    _status_driver(monkeypatch, owner=None, tx_result=False)
+    assert L.write_fact_status(dict(TOPIC), assistant="Claude")["status"] == "error"
+
+
+def test_write_fact_status_puts_provenance_on_a_copy_of_topic(monkeypatch):
+    import ai_memory.learn as L
+    from ai_memory.provenance import Provenance
+    _status_driver(monkeypatch, owner=None)
+    topic = dict(TOPIC)
+    prov = Provenance("mcp", trust="untrusted")
+    L.write_fact_status(topic, assistant="Claude", provenance=prov)
+    assert "provenance" not in topic          # caller's dict untouched

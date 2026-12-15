@@ -96,22 +96,57 @@ def unread_changes():
     return out, len(lines)
 
 
+def _frontmatter(text):
+    """The frontmatter block only — the slice distill.py's _stale_marker reads — so a
+    `verified:` or `stale_since:` line quoted in a memory's body cannot count."""
+    end = text.find("\n---", 3) if text.startswith("---") else -1
+    return text[:end + 1] if end != -1 else ""
+
+
+def _stamp(text, field):
+    """A frontmatter date or timestamp as an aware UTC datetime, or None."""
+    v = re.search(rf"^\s*{field}:\s*(\S+)", _frontmatter(text), re.M)
+    if not v:
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(v.group(1).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
+
+
+def superseded(text):
+    """True when `verified:`/`observed:` is later than `stale_since:` — the memory was
+    re-derived after it was marked. distill.py's _stale_marker hides such a mark, so it
+    must not count as "already marked" either, or a later trigger would never show."""
+    marked = _stamp(text, "stale_since")
+    confirmed = [d for d in (_stamp(text, "verified"), _stamp(text, "observed")) if d]
+    return bool(marked and confirmed and max(confirmed) > marked)
+
+
 def mark(path, text, subsystem, when, dry):
-    """Insert stale_since: into the metadata block. Returns a status string."""
-    if re.search(r"^\s*stale_since:", text, re.M):
+    """Insert stale_since: into the metadata block, or move a superseded one forward.
+    Returns a status string."""
+    old = re.search(r"^[ \t]*stale_since:.*\n", _frontmatter(text), re.M)
+    if old and not superseded(text):
         return "already marked"
-    m = re.search(r"^(metadata:[ \t]*\n(?:[ \t]+\S.*\n)*)", text, re.M)
-    if not m:
-        return "no metadata block — skipped"
-    if dry:
-        return f"WOULD mark (trigger {subsystem})"
-    new = m.group(1).rstrip("\n") + f"\n  stale_since: {when}\n"
-    updated = text[:m.start(1)] + new + text[m.end(1):]
+    if old:
+        if dry:
+            return f"WOULD re-mark (re-derived since last mark; trigger {subsystem})"
+        updated = text[:old.start()] + f"  stale_since: {when}\n" + text[old.end():]
+    else:
+        m = re.search(r"^(metadata:[ \t]*\n(?:[ \t]+\S.*\n)*)", text, re.M)
+        if not m:
+            return "no metadata block — skipped"
+        if dry:
+            return f"WOULD mark (trigger {subsystem})"
+        new = m.group(1).rstrip("\n") + f"\n  stale_since: {when}\n"
+        updated = text[:m.start(1)] + new + text[m.end(1):]
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(updated)
     os.replace(tmp, path)
-    return f"marked (trigger {subsystem})"
+    return f"{'re-marked' if old else 'marked'} (trigger {subsystem})"
 
 
 def clear(filename):

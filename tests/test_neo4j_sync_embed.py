@@ -132,7 +132,7 @@ def test_sync_writer_dedupes_rows_after_deleting_old_words():
 
 
 # ---------------------------------------------------------------------------
-# Private #2 — the session-sync writer must not clobber another mind's Fact
+# Review #2 — the session-sync writer must not clobber another mind's Fact
 # ---------------------------------------------------------------------------
 
 def test_sync_writer_refuses_another_minds_fact(capsys):

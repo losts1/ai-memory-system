@@ -30,14 +30,13 @@ from pathlib import Path
 # Ensure ai_memory package is importable when run as a script
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from ai_memory.embed import embed_fact, embed_text
+from ai_memory.embed import embed_text
 from ai_memory.learn import (
     is_topic_saturated,
     parse_learned_topics,
     rebuild_graph,
     sync_facts,
 )
-from ai_memory.retrieval_config import load_retrieval_config
 
 _WORKSPACE = Path(os.getenv("AI_MEMORY_DIR", str(Path.home() / ".ai-memory")))
 MEMORY_DIR = _WORKSPACE / 'memory'
@@ -116,8 +115,6 @@ def _build_fact_metadata(topic: dict) -> dict:
 def _update_indexes_and_optional_extraction(topics: list, driver, extract_params: bool) -> None:
     if EMBEDDING_INDEX_AVAILABLE:
         update_embedding_index(topics)
-    if NEO4J_VECTOR_AVAILABLE:
-        update_neo4j_vector(topics, driver)
     if extract_params:
         print("\nRunning parameter extraction...")
         try:
@@ -130,10 +127,11 @@ def _update_indexes_and_optional_extraction(topics: list, driver, extract_params
             print(f"Warning: param extraction failed: {e}", file=sys.stderr)
 
 
-def _sync_text_only(topics: list, assistant) -> int:
-    """Write topics to Neo4j as text only (embed_fn=None) — update_neo4j_vector below is the
-    script's single embedding pass, so sync_facts must not embed each topic a second time."""
-    return sync_facts(topics, assistant=assistant, embed_fn=None)
+def _sync_topics(topics: list, assistant, *, embed_fn=embed_text) -> int:
+    """Write topics to Neo4j, text and vector in one statement per Fact (spec §4) — sync_facts is
+    the script's single embedding pass. It embeds outside the write transaction and falls back to
+    a text-only write when the embedder returns nothing; without the ollama package it is not tried."""
+    return sync_facts(topics, assistant=assistant, embed_fn=embed_fn if NEO4J_VECTOR_AVAILABLE else None)
 
 
 def main():
@@ -206,11 +204,11 @@ def main():
         return
 
     print(f"Found {len(all_topics)} new topics to sync")
-    synced = _sync_text_only(all_topics, args.assistant)
+    synced = _sync_topics(all_topics, args.assistant)
     print(f"\nSynced {synced}/{len(all_topics)} topics to Neo4j")
 
     # Optional embedding index updates (CLI-only, complex deps)
-    if EMBEDDING_INDEX_AVAILABLE or NEO4J_VECTOR_AVAILABLE or args.extract_params:
+    if EMBEDDING_INDEX_AVAILABLE or args.extract_params:
         try:
             from ai_memory._config import get_driver as _get_driver
             _driver = _get_driver()
@@ -242,29 +240,6 @@ def update_embedding_index(topics: list) -> int:
         return added
     except Exception as e:
         print(f"Warning: Could not update embedding index: {e}", file=sys.stderr)
-        return 0
-
-
-def update_neo4j_vector(topics: list, driver, *, embed_fn=embed_text) -> int:
-    """Embed each synced topic's Fact from its canonical text (spec §4) with provenance, CAS-guarded."""
-    try:
-        with driver.session() as session:
-            cfg = load_retrieval_config(session)
-            if cfg is None:
-                print("  RetrievalConfig missing; skipping embeddings (run ai-memory embed --all)", file=sys.stderr)
-                return 0
-            counts = {"embedded": 0, "cas_skipped": 0, "embed_failed": 0, "missing": 0}
-            for topic in topics:
-                name = topic.get("name")
-                if not name:
-                    continue
-                counts[embed_fact(session, name, cfg, embed_fn)] += 1
-        if counts["embedded"]:
-            print(f"  Embedded {counts['embedded']} facts (canonical text, config v{cfg.version}); "
-                  f"cas_skipped={counts['cas_skipped']} failed={counts['embed_failed']}")
-        return counts["embedded"]
-    except Exception as e:  # noqa: BLE001
-        print(f"Warning: Could not update Neo4j vectors: {e}", file=sys.stderr)
         return 0
 
 

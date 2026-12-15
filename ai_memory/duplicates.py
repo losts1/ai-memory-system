@@ -460,7 +460,8 @@ def duplicate_report(
         report = build_report(groups, meta, supersedes, include_handled=include_handled)
     report["params"] = {"threshold": threshold, "k": k, "index": index}
     report["summary"]["near_copy_pairs"] = len(pairs)
-    report["summary"]["supersedes_loaded"] = sum(len(olds) for olds in supersedes.values())
+    report["summary"]["supersedes_loaded"] = sum(
+        len(olds) for olds in as_supersedes_multimap(supersedes).values())
     return report
 
 

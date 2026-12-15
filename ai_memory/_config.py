@@ -1,4 +1,5 @@
 """Shared Neo4j connection and workspace config for the ai_memory library."""
+import logging
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -14,12 +15,32 @@ from neo4j.exceptions import (
 from ai_memory.exceptions import Neo4jConnectionError
 from ai_memory.vector_index import DEFAULT_FILTER_PROPS as EXPECTED_VECTOR_FILTER_PROPS
 
+log = logging.getLogger("ai_memory._config")
+
+
+def _env_number(name: str, default, cast, *, env=None):
+    """Read a numeric env var, falling back to `default` with a warning on a bad value.
+
+    These are read at import time, so a bare ``int()``/``float()`` here made a single
+    typo raise before any CLI command, script or test could run. Same convention as
+    ``_driver_kwargs``' acquisition timeout and ``mcp_server.guard_threshold``: warn,
+    keep the documented default, never take the process down over a tuning knob.
+    """
+    raw = (os.environ if env is None else env).get(name)
+    if raw is None:
+        return default
+    try:
+        return cast(raw)
+    except (TypeError, ValueError):
+        log.warning("%s=%r is not a number; using %r", name, raw, default)
+        return default
+
 
 # Driver tuning (issue #N1 / #N19 — bounded pool + lifetime; was unbounded).
 # Override per-process via env vars if needed.
-_DEFAULT_POOL_SIZE = int(os.getenv("NEO4J_MAX_POOL_SIZE", "50"))
-_DEFAULT_CONNECTION_LIFETIME = int(os.getenv("NEO4J_MAX_CONNECTION_LIFETIME", "3600"))
-_DEFAULT_QUERY_TIMEOUT = float(os.getenv("NEO4J_QUERY_TIMEOUT_S", "30"))
+_DEFAULT_POOL_SIZE = _env_number("NEO4J_MAX_POOL_SIZE", 50, int)
+_DEFAULT_CONNECTION_LIFETIME = _env_number("NEO4J_MAX_CONNECTION_LIFETIME", 3600, int)
+_DEFAULT_QUERY_TIMEOUT = _env_number("NEO4J_QUERY_TIMEOUT_S", 30.0, float)
 
 
 def get_workspace(workspace=None) -> Path:
@@ -45,11 +66,28 @@ def _driver_kwargs() -> dict:
     Default ``OFF``: the per-query "property does not exist" pings are severity
     WARNING, so a WARNING floor does not mute them. Override with
     ``NEO4J_NOTIFICATIONS_MIN_SEVERITY`` (OFF, WARNING, INFORMATION).
+
+    ``connection_acquisition_timeout`` defaults to 30 s and is overridable with
+    ``AI_MEMORY_CONNECTION_ACQUISITION_TIMEOUT``; the MCP server sets it to 5 s so a
+    half-open Bolt connection cannot hold a tool call open (MCP spec §7). Every driver
+    in the package comes through here, so a typo in that one variable would otherwise
+    raise on *every* CLI command; it warns and uses the default instead, the same
+    convention as ``mcp_server.guard_threshold``.
     """
+    raw_acquisition = os.getenv("AI_MEMORY_CONNECTION_ACQUISITION_TIMEOUT", "30")
+    try:
+        acquisition_timeout = float(raw_acquisition)
+    except ValueError:
+        log.warning(
+            "AI_MEMORY_CONNECTION_ACQUISITION_TIMEOUT=%r is not a number; using 30",
+            raw_acquisition,
+        )
+        acquisition_timeout = 30.0
+
     return dict(
         max_connection_pool_size=_DEFAULT_POOL_SIZE,
         max_connection_lifetime=_DEFAULT_CONNECTION_LIFETIME,
-        connection_acquisition_timeout=30,
+        connection_acquisition_timeout=acquisition_timeout,
         notifications_min_severity=os.getenv(
             "NEO4J_NOTIFICATIONS_MIN_SEVERITY", "OFF"
         ),

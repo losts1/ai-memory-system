@@ -376,3 +376,43 @@ def test_maintain_edges_for_statements_identical(nm):
     # 12 = un-pick, 13 = revocation.
     for i in (3, 6, 7, 12, 13):
         assert s_lib.calls[i][0] == s_cli.calls[i][0], i
+
+
+def test_mcp_search_tool_returns_the_library_hit_keys_plus_only_provenance_trust(monkeypatch):
+    """Spec §10 contract: the MCP `search` tool must not rename, drop or reshape a hit.
+    The one permitted addition is `provenance_trust` (spec §4.1).
+
+    The expected key set is derived from the real ``ai_memory.search._rows_to_hits`` at
+    test time — not a hard-coded literal — for both a vector-origin row (which carries
+    the extra ``vec_score`` key) and a lexical-origin row (which does not), so this test
+    catches drift in the library's hit shape instead of silently missing it.
+    """
+    pytest.importorskip("mcp", reason="ai_memory.mcp_server needs the [mcp] extra (Python >= 3.10)")
+    import ai_memory.mcp_server as M
+    from ai_memory.search import _rows_to_hits
+
+    vec_row = {"name": "Kelly Criterion", "text": "bet sizing", "key_points": ["edge/odds"],
+               "assistant": "Nova", "status": "active", "space": "core", "s": 0.87}
+    lex_row = {"name": "Other Fact", "text": "lexical evidence", "key_points": [],
+               "assistant": "Grok", "status": None, "space": "shared", "s": 5.0}
+    vec_hit = _rows_to_hits([vec_row], "vec")[0]
+    lex_hit = _rows_to_hits([lex_row], "ft")[0]
+    assert "vec_score" in vec_hit and "vec_score" not in lex_hit  # sanity: legs really differ
+
+    class _S:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def run(self, q, **p):
+            return [{"name": n, "trust": "trusted"} for n in p.get("names", [])]
+
+    class _D:
+        def session(self): return _S()
+
+    monkeypatch.setattr(M, "search_hybrid", lambda q, **kw: [dict(vec_hit), dict(lex_hit)])
+    hits = {h["name"]: h for h in M.do_search(_D(), "kelly")}
+    library_hits = {"Kelly Criterion": vec_hit, "Other Fact": lex_hit}
+    for name, library_hit in library_hits.items():
+        hit = hits[name]
+        assert set(hit) == set(library_hit) | {"provenance_trust"}
+        for key in library_hit:
+            assert hit[key] == library_hit[key], key

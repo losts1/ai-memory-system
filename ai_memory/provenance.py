@@ -14,7 +14,7 @@ from typing import Any, Literal, Optional
 TrustLevel = Literal["trusted", "untrusted", "suspicious", "high_risk", "unknown"]
 SourceType = Literal[
     "user", "web_fetch", "bash", "read", "api", "memory",
-    "system", "learner", "legacy", "manual"
+    "system", "learner", "legacy", "manual", "mcp"
 ]
 
 

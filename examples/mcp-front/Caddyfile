@@ -1,0 +1,62 @@
+# Instance front door. TLS + HSTS + a strict route allowlist; everything else 404s
+# before it reaches the Python app (docs/MCP-SECURITY.md §5).
+#
+# Machine-validated against Caddy v2.11.4 (2026-09-09): `caddy validate` returns
+# "Valid configuration", with only a cosmetic "input is not formatted" warning that
+# `caddy fmt --overwrite` clears. Re-run `caddy validate --config /etc/caddy/Caddyfile`
+# after any edit -- it is the only check between a typo and a front door that will not start.
+#
+# Replace mcp.example.net with your hostname and you@example.net with your ACME contact.
+
+{
+	email you@example.net
+}
+
+mcp.example.net {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		# reverse_proxy copies the upstream (uvicorn) response headers back in AFTER
+		# this block runs, so removing -Server here would otherwise be undone; `defer`
+		# re-runs this block once more, after the proxy, so it actually takes effect.
+		-Server
+		defer
+	}
+
+	# Single log stream, journald: this unit's stdout/stderr and the app's own
+	# (systemd-captured) share one namespace -- see ai-memory-mcp-front.service
+	# `LogNamespace=` and README.md §7. Deliberately no file output and no size-based
+	# rotation directive here: Caddy only deletes an already-rolled file, and a
+	# single-user front door will not write 10MB of JSON before the heat death of the
+	# universe, so a size trigger is not a retention mechanism for this box. journald's
+	# namespace-scoped time-based retention (README.md §7) is.
+	#
+	# request>uri (carries the /authorize and /consent query string -- state_key, the
+	# authorization code) and resp_headers (carries the /consent redirect's Location,
+	# which also carries the code) are dropped so this stream never puts on disk what
+	# ai_memory_front/logging.py deliberately keeps off it. The app's own access log
+	# already records method, path and status, so nothing is lost by dropping them here.
+	log {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request>uri delete
+				request>headers delete
+				resp_headers delete
+			}
+		}
+	}
+
+	@allowed path /mcp /.well-known/* /authorize /token /register /consent
+	handle @allowed {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1        # do not buffer text/event-stream responses
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}

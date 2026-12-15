@@ -7,12 +7,129 @@ Versioning follows [SemVer](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+### Added
+- **MCP server (`ai-memory mcp`).** Five tools over the Model Context Protocol —
+  `search`, `traverse`, `stats`, `health` and a guarded `write` — served over stdio for
+  local harnesses or over loopback streamable HTTP for a remote connector. New `[mcp]`
+  extra (`mcp>=2.1,<3`, Python >= 3.10). Design:
+  `docs/superpowers/specs/2026-09-06-mcp-server-design.md`; threat model:
+  `docs/MCP-SECURITY.md`.
+- `learn.write_fact_status(topic, …) -> {"status", "reason"}` distinguishes
+  `written` / `owner_conflict` / `unreachable` / `error`, which the bool from
+  `write_fact` cannot. `write_fact` keeps its bool contract.
+- `write_fact` and `_sync_fact_tx` take an optional `extra_props` mapping, set in the same
+  MERGE statement and refused when a key would shadow a standard Fact field.
+- `"mcp"` is a `SourceType` literal, so MCP-origin Facts stay distinguishable from `"api"`.
+- `AI_MEMORY_CONNECTION_ACQUISITION_TIMEOUT` overrides the Neo4j pool acquisition timeout
+  (default 30 s unchanged); the MCP server uses 5 s.
+- `examples/systemd/ai-memory-mcp.service` and `examples/systemd/ai-memory-tunnel.service`.
+- **MCP front door (`ai-memory-mcp-front`).** A separate `[mcp-front]` extra and package,
+  `ai_memory_front/`, that runs on a small instance in front of a reverse SSH tunnel:
+  a single-user OAuth 2.1 authorization server (RFC 9728 protected-resource metadata,
+  RFC 8414 authorization-server metadata, PKCE S256, RFC 8707 resource indicators,
+  RFC 9207 `iss`) plus a bearer-verifying reverse proxy for `/mcp`. It imports no graph
+  client: no `neo4j`, no Bolt, no Ollama, no memory on the instance.
+- `examples/mcp-front/` — Caddyfile, systemd unit, deployment README (including the
+  restricted `authorized_keys` line) and an hourly connector probe.
+- `ai-memory eval --json`: each `per_ranker` record gains `unjudged_reasons`, a list of
+  `{"query", "reason"}` in the same order as `unjudged`, with `reason` either `pool_empty`
+  (no ranker retrieved anything) or `judge_failed` (the judge's replies could not be
+  parsed). Additive: `unjudged`, the metrics, the table and `--gate-against` are unchanged,
+  and a baseline JSON without the key still gates.
+
+### Changed
+- `scripts/rlm/neo4j_learn_sync.py` writes each Fact's text and vector in **one** statement
+  (spec §4) by passing the embedder into `sync_facts`, instead of a text-only sync followed
+  by a second `embed_fact` pass. `update_neo4j_vector` is removed. Consequences: only Facts
+  the script actually wrote are embedded (the old pass also re-embedded another mind's
+  Facts it had been refused on); the vector's CAS guard is `content` only, as for every
+  `_sync_fact_tx` write; and the `Embedded N facts … cas_skipped= failed=` line is gone. An
+  embedder that returns nothing still falls back to a text-only write, and without the
+  `ollama` package no embedding is attempted.
+- `sync_facts` prints `RetrievalConfig missing; writing text without embedding (run
+  ai-memory embed --all)` once per call when no config has been published and an
+  `embed_fn` was given — the warning the learn-sync's removed second pass used to print.
+  Not printed for `embed_fn=None`, nor by `write_fact`/`write_fact_status`.
+- `learn._sync_fact_tx` writes the `HAS_WORD` index inside its main statement
+  (`WITH DISTINCT f` + `FOREACH`, the shape `scripts/neo4j_sync.py` already used) rather
+  than in a separate `UNWIND` run. Same graph state, one fewer round trip, and the
+  statement now returns one row however many old word edges the Fact had.
+- `learn._sync_fact_tx` re-raises after a failed run instead of returning `False`. With a
+  real driver the old return never produced a soft failure — `execute_write` tried to
+  commit and raised `TransactionError`, hiding the original error. Visible effects:
+  `write_fact_status` reports the real reason, a mid-transaction `ServiceUnavailable` gets
+  the managed retry, and a Python-level error in one topic now aborts the `sync_facts`
+  batch instead of skipping that topic. `write_fact` still returns `False`.
+
+### Security
+- MCP `write` is stricter than the library: a Fact owned by another mind **or untagged**
+  is refused, and the name match is a Unicode confusable skeleton (NFKC + casefold + an
+  explicit Cyrillic/Greek look-alike map), so a homoglyph alias cannot create a look-alike
+  Fact beside another mind's.
+- Every MCP write is scored by the local prompt guard before it lands and fails **closed**:
+  an unreachable guard or a reply without a numeric `risk_score` refuses the write.
+  At or above `AI_MEMORY_GUARD_THRESHOLD` the request is appended to a quarantine JSONL
+  and nothing is written.
+- MCP writes are rate limited to 1/s and 200 per UTC day per token subject (per process).
+- In HTTP mode the server binds `127.0.0.1` only, pins `Host`/`Origin` to
+  `AI_MEMORY_MCP_PUBLIC_URL`, and requires an HMAC-signed `X-AI-Memory-Subject` header
+  with a ±300 s timestamp window; without it every `/mcp` request is `401`.
+- Client ID Metadata Documents are preferred and are fetched only from an allowlisted
+  domain over HTTPS, with no redirects, a 64 KiB cap and every resolved address checked to
+  be globally routable. Dynamic Client Registration is a capped fallback: at most 5 live
+  clients, HTTPS redirect URIs only, 30-day expiry.
+- The `resource` parameter is required on both the authorization and token requests and
+  must equal the canonical resource; the proxy re-checks the token's audience on **every**
+  request and never forwards a token anywhere.
+- Access tokens are opaque random strings stored SHA-256-hashed in a mode-600 state file
+  with subject, scopes, audience and expiry; refresh tokens rotate on use.
+- The consent page is passphrase-gated with a single-use 10-minute CSRF state, an
+  exact-match redirect URI taken from the stored request (never from the form), a delay and
+  a per-IP failure limit on a wrong passphrase, and `frame-ancestors 'none'`.
+- A `write` tool call presented with a read-only token gets
+  `403` + `WWW-Authenticate: Bearer error="insufficient_scope", scope="memory:write"`.
+- The proxy strips `Authorization`, `Cookie` and any client-supplied `X-AI-Memory-Subject`,
+  and adds its own HMAC-signed `X-AI-Memory-Subject` carrying the subject and scopes.
+- The access log records source IP, method, path, status and duration only — never a body,
+  a query string or a credential header. The source IP is `X-Forwarded-For`-derived in the
+  deployed stack (uvicorn's `ProxyHeadersMiddleware`, trusting `127.0.0.1` only), so it is
+  one more thing that depends on Caddy being the sole ingress.
+- The auth store sweeps expired records inside the flock every write already holds, at most
+  once per `REAP_INTERVAL_S`. Without it an unauthenticated `GET /authorize` parked a
+  record permanently: every store operation is a whole-file load/dump/fsync, so the file
+  grew without bound, every bearer check got slower, and the only recovery was deleting the
+  file — which revokes every live credential.
+- `/authorize` admits at most 10 live pending authorizations per source — an IPv4 address,
+  or an IPv6 **/64**, from uvicorn's resolved peer — and answers the next with `429`,
+  `Retry-After` (the source's own first expiry) and `temporarily_unavailable`, before the
+  client is loaded: no CIMD fetch, no store write, no redirect to an unvalidated
+  `redirect_uri`. The store's sweep bounded how long an abandoned request lives; this bounds
+  how many one caller can park, without the global cap that would let that caller lock the
+  owner out. The source key lives on the pending record, so the limiter has no state of its
+  own to grow. A peer that is not a globally routable address is **not capped** and logs a
+  warning instead: with the proxy chain misconfigured every caller is `127.0.0.1`, and a
+  per-source cap keyed on that is the global cap. Per source means per source — many
+  addresses are many allowances. New `ai_memory_front/admission.py`.
+- Resolved CIMD clients are cached 5 at a time, soonest-to-expire evicted
+  (`AuthStore.put_cimd_client`). `put_client` was an uncapped write with a 30-day TTL,
+  reachable only with documents served from an allowlisted domain. It evicts where the DCR
+  cap rejects because a CIMD record is a cache: an evicted client is fetched again on use.
+- Nothing in `ai_memory_front/` parses `X-Forwarded-For`. The consent page's per-IP
+  wrong-passphrase lockout buckets on uvicorn's resolved peer, which refuses the header
+  from an untrusted source; the previous code took the last hop from any peer, so a caller
+  reaching the app's port directly could pick a fresh bucket per guess.
+
+---
+
 ## [1.4.0] - 2026-09-08
 
 The retrieval redesign is a breaking change (`search()` defaults to hybrid, `graph=True`
 no longer returns `related_facts`, hit keys `content`/`summary` became `teaser`), so
-`pyproject.toml` is bumped to 1.4.0. Upgrading an existing install is not a `pip install`
-away — read [UPGRADING.md](./UPGRADING.md) before you start.
+`pyproject.toml` is bumped to 1.4.0; the public tag v1.3.3 is untouched.
+Measured 1.3.3-client vs 1.4.0-graph matrix: `docs/BACKCOMPAT-1.3.3.md` (reads work,
+rankings/keys differ, writers are not safe).
 
 ### Fixed (pre-release review)
 - `ai-memory nightly` no longer cuts the edge layer over when the re-embed reports

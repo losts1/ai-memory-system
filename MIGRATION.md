@@ -245,7 +245,11 @@ The following are **additive** — they do not affect existing queries:
 
 ---
 
-## Upgrading to the hybrid retrieval path (unreleased)
+## Upgrading to the hybrid retrieval path (v1.4.0)
+
+A v1.3.3 **reader** can still query a v1.4.0 graph (search / traverse / `validate_schema`
+do not throw). Rankings, hit keys, and scores are not the same, and a v1.3.3 **writer**
+is not safe on that graph. Measured matrix: [docs/BACKCOMPAT-1.3.3.md](docs/BACKCOMPAT-1.3.3.md).
 
 - **The default changed.** `MemoryClient.search(query)` with `graph=False`
   (the default) used to run a single vector query; it now always runs the
@@ -469,7 +473,7 @@ Redeploy an existing `~/.grok` install by copying the **whole** skill directory
 changed with the scripts, and it is what Grok reads to learn the commands; hooks
 and rules did not change. Do not copy only `neo4j_memory.py` +
 `test_neo4j_memory.py`: that two-file recipe (old `grok/README.md`) is the root
-cause of live `SKILL.md` lagging the script. Then `diff -rq` the
+cause of live `SKILL.md` lagging the script (review #9). Then `diff -rq` the
 two trees (step 4 in `grok/README.md`) so a later script-only commit cannot
 silently leave `~/.grok` stale. Then run `embed` once so Facts already written by Grok pick up
 `embedding_model`, `embedding_dim`, `embedding_text_sha`, and `boilerplate_version`

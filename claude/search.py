@@ -32,11 +32,21 @@ CACHE_DIR  = MEMORY_DIR / ".embed_cache"
 OLLAMA_URL   = "http://localhost:11434/api/embed"
 EMBED_MODEL  = "nomic-embed-text"
 
-# Files that live in the memory dir but are not memories.
-NON_MEMORY = {
-    "MEMORY.md", "README.md", "IMPLEMENT-MEMORY-SYSTEM.md",
-    "search.py", "distill.py", "queue_session.sh",
-}
+# What counts as a memory is decided by frontmatter, not by filename.
+#
+# This was a NON_MEMORY name blacklist. It drifted from distill.py's copy and
+# silently made non-memories retrievable: measured 2026-09-13, this file ranked
+# 147 documents against a 144-entry index — `.memory_audit_report.md`,
+# `.memory_lint_report.md` and `PLAN-2026-08-13-memory-freshness.md` were all
+# searchable as memories. Path.glob("*.md") matches dotfiles, so every generated
+# dot-report lands here the moment one is added.
+#
+# A blacklist needs an edit every time a new report or plan appears. Requiring a
+# `type:` line in the leading frontmatter block needs no maintenance and cannot
+# drift from the writer, because the writer is what puts that line there.
+MEMORY_TYPES = {"user", "feedback", "project", "reference"}
+
+_FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.S)
 
 # Score weights when both signals are available.
 SEMANTIC_WEIGHT = 0.70
@@ -51,12 +61,22 @@ MIN_SCORE = 0.05
 
 # ── File enumeration ──────────────────────────────────────────────────────────
 
+def _is_memory(path: Path) -> bool:
+    """True if the file carries memory frontmatter (a `type:` in MEMORY_TYPES)."""
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    m = _FRONTMATTER_RE.match(content)
+    if not m:
+        return False
+    t = re.search(r"^\s*type:\s*(\w+)\s*$", m.group(1), re.M)
+    return bool(t and t.group(1) in MEMORY_TYPES)
+
+
 def get_memory_files() -> list[Path]:
     """Return all .md files in the memory dir that are actual memories."""
-    return sorted(
-        f for f in MEMORY_DIR.glob("*.md")
-        if f.name not in NON_MEMORY
-    )
+    return sorted(f for f in MEMORY_DIR.glob("*.md") if _is_memory(f))
 
 
 # ── Embedding cache ───────────────────────────────────────────────────────────
@@ -238,6 +258,36 @@ def _clean_cache() -> None:
     print(f"Cache cleaned: removed {removed} orphan file(s), {total} remain.")
 
 
+def _warm_cache() -> None:
+    """
+    Embed every memory that has no cached vector, then drop orphan vectors.
+
+    Why: the cache is keyed by content hash, so editing a memory orphans its
+    vector and nothing re-embeds it until someone happens to search. Measured
+    2026-09-13, the cache held 0 usable vectors for 147 memories — a cold search
+    cost 7.8s against 0.08s warm. That latency is enough to make the retrieval
+    path unattractive to reach for at all. Run from cron after distill.py.
+    """
+    files = get_memory_files()
+    warmed = cached = 0
+    for path in files:
+        content = path.read_text(encoding="utf-8", errors="replace")
+        if _load_cached(_content_hash(content)) is not None:
+            cached += 1
+            continue
+        if get_embedding(content) is None:
+            print(
+                f"[warm] Ollama unavailable — {warmed} embedded, "
+                f"{len(files) - warmed - cached} left cold.",
+                file=sys.stderr,
+            )
+            return
+        warmed += 1
+
+    print(f"[warm] {len(files)} memories: {warmed} embedded, {cached} already cached.")
+    _clean_cache()
+
+
 def _list_memories() -> None:
     files = get_memory_files()
     if not files:
@@ -258,6 +308,7 @@ def main() -> None:
     parser.add_argument("--top",     type=int, default=5, help="Max results (default: 5)")
     parser.add_argument("--reindex",     action="store_true", help="Clear embedding cache (force re-embed all)")
     parser.add_argument("--clean-cache", action="store_true", help="Remove orphan embedding files for updated memories")
+    parser.add_argument("--warm",        action="store_true", help="Embed any memory missing a cached vector, then clean orphans")
     parser.add_argument("--list",        action="store_true", help="List all memory files")
     args = parser.parse_args()
 
@@ -267,6 +318,10 @@ def main() -> None:
 
     if args.clean_cache:
         _clean_cache()
+        return
+
+    if args.warm:
+        _warm_cache()
         return
 
     if args.list:

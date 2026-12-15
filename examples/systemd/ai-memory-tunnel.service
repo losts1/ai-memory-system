@@ -1,0 +1,35 @@
+# Reverse SSH tunnel: carries ONLY the MCP server's HTTP port to the AWS front
+# door. No Bolt, no Ollama, no credentials cross this tunnel (docs/MCP-SECURITY.md §4.1).
+#
+# The instance's sshd must have GatewayPorts no, and the home key in
+# authorized_keys must be restricted:
+#   restrict,port-forwarding,permitlisten="8765" ssh-ed25519 AAAA... ai-memory-tunnel
+#
+# User unit. Install: see examples/systemd/README.md. Replace <instance> below.
+#
+# If the instance's sshd was moved to an alternate port because the local network blocks
+# outbound TCP/22 to it (mcp-front README §4, "If your network blocks outbound TCP/22"),
+# add `-p <port>` to the ExecStart below. On port 22 in that situation this tunnel does not
+# connect at all, or connects and then flaps -- which reads as an instance fault, not a
+# network one. Add `-i <key> -o IdentitiesOnly=yes` too if the tunnel key is not the default
+# identity, otherwise ssh may offer another key first and be refused.
+[Unit]
+Description=ai-memory reverse SSH tunnel to the MCP front door
+After=network-online.target ai-memory-mcp.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# -N keeps the session alive with no remote command; ExitOnForwardFailure turns a
+# stale bind into a restart instead of a silent dead listener.
+ExecStart=/usr/bin/autossh -M 0 -N \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 \
+  -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:8765:127.0.0.1:8765 \
+  ai-memory-tunnel@<instance>
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

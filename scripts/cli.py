@@ -516,6 +516,47 @@ def cmd_supersede(args: argparse.Namespace) -> int:
             pass
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    """Serve the memory graph over MCP (spec docs/superpowers/specs/2026-09-06-mcp-server-design.md)."""
+    import anyio
+
+    import ai_memory.mcp_server as M
+
+    if args.transport == "http":
+        public_url = os.getenv("AI_MEMORY_MCP_PUBLIC_URL")
+        secret = os.getenv("AI_MEMORY_MCP_SHARED_SECRET")
+        missing = [n for n, v in (("AI_MEMORY_MCP_PUBLIC_URL", public_url),
+                                  ("AI_MEMORY_MCP_SHARED_SECRET", secret)) if not v]
+        if missing:
+            print(f"Error: --transport http requires {' and '.join(missing)}", file=sys.stderr)
+            return 2
+        if len(secret) < M.MIN_SECRET_LEN:
+            print(f"Error: AI_MEMORY_MCP_SHARED_SECRET must be at least "
+                  f"{M.MIN_SECRET_LEN} characters (it is {len(secret)}); "
+                  f"use the same 32+ character random string as the instance",
+                  file=sys.stderr)
+            return 2
+        driver = M.open_driver()
+        try:
+            anyio.run(lambda: M.serve_http(driver, public_url=public_url, secret=secret, port=args.port))
+            return 0
+        finally:
+            try:
+                driver.close()
+            except Exception:  # noqa: BLE001, S110
+                pass
+
+    driver = M.open_driver()
+    try:
+        anyio.run(lambda: M.serve_stdio(driver))
+        return 0
+    finally:
+        try:
+            driver.close()
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ai-memory",
@@ -701,6 +742,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--apply", action="store_true",
                     help="write the supersede(s); without this, only print the plan (dry run)")
     p.set_defaults(func=cmd_supersede)
+
+    # mcp (ai_memory.mcp_server)
+    p = subparsers.add_parser(
+        "mcp",
+        help="Serve the memory graph over the Model Context Protocol (search/traverse/stats/health/write)",
+        description=(
+            "stdio for local harnesses (Claude Code, Codex, Cursor); http binds 127.0.0.1 only "
+            "and requires AI_MEMORY_MCP_PUBLIC_URL and AI_MEMORY_MCP_SHARED_SECRET."
+        ),
+    )
+    p.add_argument("--transport", choices=["stdio", "http"], default="stdio",
+                   help="stdio (default) or streamable HTTP on loopback")
+    p.add_argument("--port", type=int, default=8765,
+                   help="port for --transport http (bound to 127.0.0.1 only); default 8765")
+    p.set_defaults(func=cmd_mcp)
 
     # eval (ai_memory.eval.harness)
     p = subparsers.add_parser(

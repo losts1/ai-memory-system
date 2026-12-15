@@ -59,7 +59,7 @@ def test_choose_keeper_prefers_name_time_then_updated_then_created():
 
 
 def test_choose_keeper_null_status_counts_as_live():
-    """Private #2: `live` here must mean the same thing it means to is_handled,
+    """Review #2: `live` here must mean the same thing it means to is_handled,
     build_report and retrieval._is_active — status not in ("superseded", "removed").
     A NULL-status member is live, so it can be the only live member..."""
     members = [_m("A"), _m("B", status="superseded")]

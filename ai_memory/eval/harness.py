@@ -115,7 +115,7 @@ def _kw(filters: dict) -> dict:
 def evaluate(golden: List[dict], rankers: Dict[str, Ranker], judge_call, model: str,
              cache: Optional[JudgeCache], k: int = 5, pool_n: int = 10) -> dict:
     per: Dict[str, dict] = {n: {"exact5": [], "ndcg5": [], "recall5": [], "mrr": [], "unjudged": [],
-                                "judged_queries": 0, "candidates": 0} for n in rankers}
+                                "unjudged_reasons": [], "judged_queries": 0, "candidates": 0} for n in rankers}
     pool_total = 0
     for g in golden:
         runs = {n: r(g["query"], g["filters"], pool_n) for n, r in rankers.items()}
@@ -127,10 +127,13 @@ def evaluate(golden: List[dict], rankers: Dict[str, Ranker], judge_call, model: 
         # An empty pool (no ranker retrieved anything) is unjudged, not "judged with
         # nDCG 0" — spec §8 says an unjudged golden fails closed (review #3).
         grades = judge_query(g["query"], list(pool.values()), judge_call, model=model, cache=cache) if pool else None
+        # Labelling only: `unjudged` stays the list gate() reads; this says which of the two causes it was.
+        reason = "judge_failed" if pool else "pool_empty"
         for n, hits in runs.items():
             per[n]["candidates"] += len(hits)
             if grades is None:
                 per[n]["unjudged"].append(g["query"])
+                per[n]["unjudged_reasons"].append({"query": g["query"], "reason": reason})
                 continue
             # exact5 is appended only for judged rows so every column shares the
             # judged_queries denominator (review #3).
@@ -148,7 +151,7 @@ def evaluate(golden: List[dict], rankers: Dict[str, Ranker], judge_call, model: 
     for n, m in per.items():
         out["per_ranker"][n] = {"exact5": avg(m["exact5"]), "ndcg5": avg(m["ndcg5"]), "recall5": avg(m["recall5"]),
                                 "mrr": avg(m["mrr"]), "unjudged": m["unjudged"], "judged_queries": m["judged_queries"],
-                                "candidates": m["candidates"]}
+                                "candidates": m["candidates"], "unjudged_reasons": m["unjudged_reasons"]}
     return out
 
 

@@ -1,0 +1,34 @@
+# The OAuth front door. No graph credentials, no Bolt, no Ollama on this box.
+[Unit]
+Description=ai-memory MCP front door (OAuth 2.1 + reverse proxy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ai-memory
+Group=ai-memory
+# mode 600, owned by ai-memory: holds AI_MEMORY_MCP_PASSPHRASE and the HMAC shared secret.
+EnvironmentFile=/etc/ai-memory/mcp.env
+ExecStart=/opt/ai-memory/venv/bin/ai-memory-mcp-front --host 127.0.0.1 --port 8080
+Restart=on-failure
+RestartSec=5
+StateDirectory=ai-memory
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/ai-memory
+# Isolate this unit's stdout/stderr into its own journald namespace so retention can be
+# set for just this stream without touching the system journal (spec §9.2, 14-day
+# retention). Caddy's `caddy.service` needs a matching `LogNamespace=ai-memory-mcp-front`
+# override (README.md §3) so its own access log -- sent to stderr, not to a file -- lands
+# in the same namespace and shares this policy. LogNamespace alone sets no retention:
+# create /etc/systemd/journald@ai-memory-mcp-front.conf.d/retention.conf with
+# `Storage=persistent`, `MaxFileSec=1day` and `MaxRetentionSec=14day` (README.md §7 says
+# why all three, not just the last one, are required).
+LogNamespace=ai-memory-mcp-front
+
+[Install]
+WantedBy=multi-user.target

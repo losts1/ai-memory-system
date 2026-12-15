@@ -127,8 +127,18 @@ def dead_paths(text):
         # ~/... copy", "there used to be a decoy at ...", "likely stale
         # or orphaned". Those memories are correct and its absence confirms them.
         # Verified 2026-08-13: 5 of 9 remaining findings were this shape.
+        # The negation can also FOLLOW the path: "`~/trading/dashboard-next`
+        # (the path CLAUDE.md gives ...) does\nNOT exist" was flagged on 2026-09-10 by
+        # a before-only window. Look after it too, but only within the sentence that
+        # names the path: stop at a sentence end, a blank line or a list/table/heading
+        # line, and at the line break when nothing follows the path on its own line —
+        # "see ~/x.log\nThe old copy is NOT used" is a new thought, not a wrapped one.
         for m in re.finditer(re.escape(cand), text):
-            window = text[max(0, m.start() - 120):m.start()]
+            after = re.split(r"[.!?]\s|\n\s*\n|\n\s*(?:[-*+>|#]|\d+\.)\s",
+                             text[m.end():m.end() + 120], maxsplit=1)[0]
+            if not after.split("\n", 1)[0].strip(" \t`'\"),;:"):
+                after = ""
+            window = text[max(0, m.start() - 120):m.start()] + " " + after
             if not NEGATED.search(window):
                 out.add(cand)
                 break
@@ -210,6 +220,17 @@ On 2026-08-04T09:12:44Z, origin was 80 commits ahead and local held 15 unpushed 
 Re-derive before acting: `git -C ~/trading rev-list --left-right --count origin/master...HEAD`
 """
 
+# Negation AFTER the path — the shape reference_dashboard_project_path.md used on
+# 2026-09-06, which the before-only window flagged. The second fixture holds the
+# sentence bound: a "NOT" in the next sentence must not excuse the path.
+FIXTURE_NEGATED_AFTER = "The app at `~/gone/dashboard-next` (named in CLAUDE.md) does\nNOT exist.\n"
+FIXTURE_NEGATION_ELSEWHERE = "Logs are at `~/gone/app.log`. The old copy is NOT used.\n"
+# A path that ends its line, then a NOT on the next line or list item: a new thought. The
+# first version of the after-window excused both (found in review, 2026-09-10). Kept as
+# separate texts: joined, the first case's NOT would sit in the second path's BEFORE-window.
+FIXTURE_NEGATION_NEXT_LINE = ("See ~/gone/x.log\nThe decoy is NOT used.\n",
+                              "- logs: ~/gone/y.log\n- the old copy is NOT used\n")
+
 
 def selftest():
     # `dead_paths` asks the filesystem whether a named path is still there, so any
@@ -224,6 +245,9 @@ def selftest():
         os.environ["HOME"] = home          # os.path.expanduser reads it on POSIX
         try:
             rotted = inspect(FIXTURE_GOOD)                  # ~/trading absent
+            after = inspect(FIXTURE_NEGATED_AFTER)          # ~/gone never exists
+            elsewhere = inspect(FIXTURE_NEGATION_ELSEWHERE)
+            nextline = [f for t in FIXTURE_NEGATION_NEXT_LINE for f in inspect(t)]
             os.makedirs(os.path.join(home, "trading"))
             bad, good = inspect(FIXTURE_BAD), inspect(FIXTURE_GOOD)
         finally:
@@ -242,6 +266,16 @@ def selftest():
     fires = "dead-path" in {k for k, _ in rotted}
     ok &= fires
     print(f"  flags a path that is gone{'':<15} {'PASS' if fires else 'FAIL'}")
+    excused = "dead-path" not in {k for k, _ in after}
+    ok &= excused
+    print(f"  negation after a path excuses it{'':<8} {'PASS' if excused else 'FAIL'}")
+    bounded = "dead-path" in {k for k, _ in elsewhere}
+    ok &= bounded
+    print(f"  ...but not from the next sentence{'':<7} {'PASS' if bounded else 'FAIL'}")
+    flagged = {msg.split(": ", 1)[-1] for k, msg in nextline if k == "dead-path"}
+    line_bound = flagged == {"~/gone/x.log", "~/gone/y.log"}
+    ok &= line_bound
+    print(f"  ...nor from the next line or list item{'':<2} {'PASS' if line_bound else 'FAIL — ' + str(flagged)}")
     clean = not good
     ok &= clean
     print(f"  corrected form is clean{'':<17} {'PASS' if clean else 'FAIL — ' + str(good)}")

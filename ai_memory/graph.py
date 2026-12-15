@@ -12,8 +12,21 @@ For bulk operations use MemoryClient, which holds a persistent driver.
 import sys
 from typing import Any, Dict, List, Optional, Set
 
-from ai_memory._config import get_driver
+from neo4j import Query
+
+from ai_memory._config import get_driver, get_query_timeout
 from ai_memory.metadata import make_teaser
+
+
+def _q(text: str) -> Query:
+    """Wrap Cypher with the configured per-query timeout (`NEO4J_QUERY_TIMEOUT_S`).
+
+    `connection_acquisition_timeout` bounds pool checkout only, not an in-flight query,
+    so without this a caller that walks away — an MCP tool thread abandoned at its
+    deadline — leaves the session held until the server finishes. `search` has always
+    done this; these reads now do too.
+    """
+    return Query(text, timeout=get_query_timeout())
 
 DEFAULT_DEPTH = 2
 MAX_DEPTH_CAP = 3
@@ -140,17 +153,17 @@ def _process_traversal_records(
 
 def _get_label_counts(session) -> Dict[str, int]:
     try:
-        label_result = session.run(
+        label_result = session.run(_q(
             "CALL db.labels() YIELD label "
             "CALL apoc.cypher.run('MATCH (n:' + label + ') RETURN count(n) as cnt', {}) YIELD value "
             "RETURN label, value.cnt AS count ORDER BY count DESC"
-        )
+        ))
         return {record['label']: record['count'] for record in label_result}
     except Exception:
         label_counts = {}
         for label in ['Fact', 'Word', 'Session', 'Event']:
             try:
-                r = session.run(f"MATCH (n:{label}) RETURN count(n) AS cnt")
+                r = session.run(_q(f"MATCH (n:{label}) RETURN count(n) AS cnt"))
                 rec = r.single()
                 label_counts[label] = rec['cnt'] if rec else 0
             except Exception:
@@ -160,7 +173,7 @@ def _get_label_counts(session) -> Dict[str, int]:
 
 def _get_edge_counts(session) -> Dict[str, int]:
     try:
-        result = session.run("CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType")
+        result = session.run(_q("CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType"))
         edge_types = [r['relationshipType'] for r in result]
     except Exception:
         edge_types = ['RELATED_TO', 'HAS_WORD', 'SHARES_PARAMETER']
@@ -168,7 +181,7 @@ def _get_edge_counts(session) -> Dict[str, int]:
     edge_counts = {}
     for etype in edge_types:
         try:
-            r = session.run(f"MATCH ()-[r:{etype}]->() RETURN count(r) AS cnt")
+            r = session.run(_q(f"MATCH ()-[r:{etype}]->() RETURN count(r) AS cnt"))
             rec = r.single()
             edge_counts[etype] = rec['cnt'] if rec else 0
         except Exception:
@@ -220,12 +233,12 @@ def traverse(
         visited: Set[str] = {start}
         with driver.session() as session:
             check = session.run(
-                "MATCH (f:Fact {name: $name}) RETURN f.name LIMIT 1", {'name': start}
+                _q("MATCH (f:Fact {name: $name}) RETURN f.name LIMIT 1"), {'name': start}
             )
             if not check.single():
                 return {'success': False, 'error': f'Fact node not found: {start!r}'}
             try:
-                records = session.run(cypher, {
+                records = session.run(_q(cypher), {
                     'start_name': start,
                     'max_nodes': max_nodes,
                     'assistant': assistant,
@@ -306,12 +319,12 @@ def trace_parameter(
         visited: Set[str] = {start}
         with driver.session() as session:
             check = session.run(
-                "MATCH (f:Fact {name: $name}) RETURN f.name AS name LIMIT 1", {'name': start}
+                _q("MATCH (f:Fact {name: $name}) RETURN f.name AS name LIMIT 1"), {'name': start}
             )
             if not check.single():
                 return {'success': False, 'error': f'Fact node not found: {start!r}'}
             try:
-                records = session.run(cypher, {
+                records = session.run(_q(cypher), {
                     'start_name': start,
                     'param': parameter.lower(),
                     'max_nodes': max_nodes,
@@ -354,12 +367,12 @@ def graph_stats(*, workspace=None, driver=None) -> Dict[str, Any]:
             stats['edge_counts'] = edge_counts
             stats['total_edges'] = sum(v for v in edge_counts.values() if v >= 0)
             try:
-                r = session.run(
+                r = session.run(_q(
                     "MATCH (f:Fact) "
                     "OPTIONAL MATCH (f)-[rel:RELATED_TO]->() "
                     "WITH f, count(rel) AS deg "
                     "RETURN avg(deg) AS avg_degree, count(f) AS total_facts"
-                )
+                ))
                 rec = r.single()
                 if rec:
                     stats['fact_avg_related_to_degree'] = round(float(rec['avg_degree'] or 0), 2)

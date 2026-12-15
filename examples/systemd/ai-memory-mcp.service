@@ -1,0 +1,30 @@
+# ai-memory mcp: the MCP server for the memory graph, bound to 127.0.0.1 only.
+# The AWS front door reaches it through the reverse SSH tunnel in
+# ai-memory-tunnel.service; nothing else on this box should talk to it.
+#
+# User unit. Install: see examples/systemd/README.md. Edit the paths and the
+# environment file below before enabling.
+[Unit]
+Description=ai-memory MCP server (loopback HTTP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Directory holding .env.neo4j (NEO4J_URI / credentials / NEO4J_VECTOR_INDEX).
+Environment=AI_MEMORY_DIR=%h/.ai-memory
+# AI_MEMORY_MCP_PUBLIC_URL, AI_MEMORY_MCP_SHARED_SECRET, AI_MEMORY_MCP_ASSISTANT,
+# AI_MEMORY_GUARD_URL, AI_MEMORY_GUARD_THRESHOLD, AI_MEMORY_MCP_QUARANTINE.
+# Keep this file mode 600: it holds the HMAC shared secret.
+EnvironmentFile=%h/.ai-memory/mcp.env
+WorkingDirectory=%h/ai-memory-system
+# The venv must have the `mcp` extra: pip install -e '.[mcp]'
+ExecStart=%h/ai-memory-system/venv/bin/ai-memory mcp --transport http --port 8765
+Restart=on-failure
+RestartSec=5
+# The server needs Neo4j, Ollama and the prompt guard; all are local.
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
