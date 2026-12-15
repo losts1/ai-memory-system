@@ -64,7 +64,7 @@ Be precise about which protections that leaves in place, because they are not un
 | Tool | Rate limited | Prompt-guard scanned | Ownership guard |
 |---|---|---|---|
 | `write` | yes — 1/s and 200/UTC-day per token subject | yes, fails closed | yes |
-| `search`, `traverse`, `stats`, `health` | yes — 60/rolling-minute and 2,000/UTC-day per token subject | **no** (nothing to scan: no input is stored) | n/a |
+| `search`, `traverse`, `stats`, `health` | yes — 60 per fixed 60 s window and 2,000/UTC-day per token subject | **no** (nothing to scan: no input is stored) | n/a |
 
 The front door adds no limit on **tool calls**; the read limit lives at home, keyed on
 the same token subject as the write limit. **Implemented 2026-09-10** (`read_limit_check`,
@@ -110,8 +110,8 @@ and being wrong costs a re-fetch, not a refusal) and the 60 s log interval.
 
 Its shape deliberately differs from the write limiter. Writes use a 1/s minimum interval;
 reads must not, because one conversation turn can legitimately issue several searches in
-parallel and a minimum interval would refuse the second one. Reads instead get a rolling
-per-minute cap, which tolerates that burst while still bounding sustained QPS — the actual
+parallel and a minimum interval would refuse the second one. Reads instead get a fixed-window
+per-minute cap (so at most 2x the cap can land across a window boundary), which tolerates that burst while still bounding sustained QPS — the actual
 exposure here, which is availability rather than confidentiality: reads never escape the
 scoping and trust filters, and writes never bypass the guard.
 

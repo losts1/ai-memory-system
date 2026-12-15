@@ -136,6 +136,14 @@ def test_check_registration_passes_a_real_document():
                                "response_types": ["code"], "scope": "memory:read"}) is None
 
 
+def test_check_registration_refuses_control_characters_in_client_name():
+    """`client_name` is logged verbatim; a newline in it forges a line in the audit log."""
+    from ai_memory_front.params import check_registration
+    for bad in ("evil\nFORGED LOG LINE", "x\x1b[2Jy", "tab\there", "nul\x00"):
+        assert check_registration({"client_name": bad, "redirect_uris": ["https://claude.ai/cb"]}) \
+            == "client_name must not contain control characters", repr(bad)
+
+
 def test_check_registration_allows_a_unicode_client_name():
     """ASCII-only is an OAuth-parameter rule; DCR metadata text is bounded by length only."""
     from ai_memory_front.params import check_registration

@@ -822,6 +822,31 @@ def test_the_consent_lockout_bucket_is_the_source_ip_not_one_global_counter(
     assert _attempt("203.0.113.9", owner_key).status_code == 401          # owner unaffected
 
 
+def test_ipv6_addresses_in_one_slash_64_share_one_consent_lockout_bucket(
+        consent_app, provider, dcr_client, monkeypatch):
+    """The lockout bucket is the same key the admission cap uses, so one IPv6 /64 is one
+    caller. Keyed on the full address, a host that owns a /64 picked a fresh address per
+    guess and the lockout never engaged -- unlimited passphrase guesses on a live state
+    key. The owner on another prefix is untouched."""
+    import ai_memory_front.consent as CN
+    monkeypatch.setattr(CN, "WRONG_PASSPHRASE_DELAY_S", 0.0)
+
+    def _attempt(peer, key):
+        async def _go():
+            async with _consent_client(consent_app, peer) as c:
+                return await c.post("/consent", data={"state_key": key, "passphrase": "wrong"})
+
+        return anyio.run(_go)
+
+    attacker_key = _pending_state_key(provider, dcr_client)
+    for i in range(CN.IP_MAX_FAILURES):
+        assert _attempt(f"2001:db8:1:2::{i + 1:x}", attacker_key).status_code == 401
+    assert _attempt("2001:db8:1:2::ffff", attacker_key).status_code == 429   # same /64: locked
+
+    owner_key = _pending_state_key(provider, dcr_client)
+    assert _attempt("2001:db8:1:3::1", owner_key).status_code == 401         # other /64: fine
+
+
 def test_a_forged_x_forwarded_for_cannot_move_the_consent_lockout_bucket(
         consent_app, provider, dcr_client, monkeypatch):
     """`_source_ip` must not re-parse the header.

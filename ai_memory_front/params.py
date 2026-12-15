@@ -127,14 +127,18 @@ def check_resource(value: "str | None", canonical: str) -> "str | None":
 
 def check_registration(doc) -> "str | None":
     """Bounds for an RFC 7591 client-metadata document, before the SDK's pydantic model
-    builds a client record from it. Length only on text fields: `client_name` is
-    legitimately unicode."""
+    builds a client record from it. Text fields get a length cap; `client_name` is
+    legitimately unicode so it is not forced to ASCII, but it is logged verbatim, so
+    control characters (a newline forges a log line) are refused."""
     if not isinstance(doc, dict):
         return "client metadata must be a JSON object"
     for field, cap in REGISTRATION_MAX_LEN.items():
         value = doc.get(field)
         if isinstance(value, str) and len(value) > cap:
             return f"{field} is longer than {cap} characters"
+    name = doc.get("client_name")
+    if isinstance(name, str) and CONTROL.search(name):
+        return "client_name must not contain control characters"
     for field, cap in REGISTRATION_MAX_ITEMS.items():
         value = doc.get(field)
         if isinstance(value, list) and len(value) > cap:

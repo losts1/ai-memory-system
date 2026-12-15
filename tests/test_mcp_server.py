@@ -639,10 +639,20 @@ def test_do_traverse_caps_depth_at_3(monkeypatch):
     assert seen["depth"] == M.MAX_DEPTH
 
 
-def test_do_traverse_passes_a_failed_result_through_untouched(monkeypatch):
+def test_do_traverse_keeps_a_failed_result_but_redacts_its_error(monkeypatch):
     import ai_memory.mcp_server as M
     monkeypatch.setattr(M, "traverse", lambda name, **kw: {"success": False, "error": "not found"})
     assert M.do_traverse(_TrustDriver({}), "Nope") == {"success": False, "error": "not found"}
+    # graph.traverse wraps the expansion query in a bare `except Exception` and returns the
+    # driver's text; a Bolt drop there names the peer, which must not reach a connector.
+    leak = ("Traversal query failed: Failed to read from defunct connection "
+            "IPv4Address(('mem.internal', 7687)) (ResolvedIPv4Address(('10.0.0.5', 7687)))\n"
+            "second line with bolt://user:pw@mem.internal:7687")
+    monkeypatch.setattr(M, "traverse", lambda name, **kw: {"success": False, "error": leak})
+    out = M.do_traverse(_TrustDriver({}), "Nope")
+    assert out["success"] is False
+    assert "mem.internal" not in out["error"] and "10.0.0.5" not in out["error"]
+    assert "\n" not in out["error"] and len(out["error"]) <= 120
 
 
 def test_do_stats_returns_counts_only_and_never_calls_vector_stats(monkeypatch):

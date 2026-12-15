@@ -413,7 +413,8 @@ _READ_DAY_COUNT: "dict[str, tuple[str, int]]" = {}
 def read_limit_check(subject: str, *, now: "float | None" = None, today: "str | None" = None) -> "str | None":
     """Consume one read slot for ``subject``, or return ``"rate_limited"``.
 
-    Bursts inside a minute are fine; the caps are per rolling window and per UTC day. A
+    Bursts inside a minute are fine; the caps are per fixed 60 s window (anchored at the
+    first accepted read) and per UTC day. A
     refusal consumes nothing, so hammering a refused endpoint cannot burn the daily cap --
     the same property rate_limit_check() has.
     """
@@ -479,6 +480,10 @@ def do_traverse(driver, name: str, *, depth: int = 1, include_untrusted: bool = 
     depth = max(1, min(int(depth), MAX_DEPTH))
     result = traverse(name, depth=depth, driver=driver)
     if not result.get("success"):
+        # graph.traverse returns the driver's own text on a failed expansion query; it can
+        # name the Bolt peer, so it gets the same one-line redaction as a raised error.
+        if "error" in result:
+            result["error"] = _one_line_reason(result["error"])
         return result
     with driver.session() as session:
         nodes = attach_trust(session, result.get("nodes") or [])

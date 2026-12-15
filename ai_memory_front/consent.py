@@ -6,8 +6,10 @@ the passphrase, so a CSRF'd or replayed /authorize produces nothing (spec §5).
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import html
+import ipaddress
 import logging
 import time
 from typing import Sequence
@@ -18,6 +20,8 @@ from mcp.server.transport_security import RequestBodyLimitMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Route, request_response
+
+from ai_memory_front.admission import IPV6_SOURCE_PREFIX
 
 log = logging.getLogger("ai_memory_front")
 
@@ -88,6 +92,25 @@ def _too_many_failures(ip: str, *, now: "float | None" = None) -> bool:
         else:
             del _FAILURES[other]
     return len(_FAILURES.get(ip, ())) >= IP_MAX_FAILURES
+
+
+def _lockout_bucket(ip: str) -> str:
+    """The lockout key for a resolved peer: an IPv4 address is itself, an IPv6 address is
+    its /64 (the admission cap's prefix), anything unparseable is the raw string.
+
+    Keyed on the full IPv6 address, a host owning a /64 rotated the low bits per guess and
+    never reached IP_MAX_FAILURES -- unlimited passphrase guesses on a live state key.
+    Unlike `admission.source_key`, non-global addresses are bucketed too: the lockout
+    always applied to them before, and a looser key here would only weaken it."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.version == 4:
+        return str(addr)
+    return str(ipaddress.ip_network((addr, IPV6_SOURCE_PREFIX), strict=False))
 
 
 def _record_failure(ip: str, *, now: "float | None" = None) -> None:
@@ -185,8 +208,9 @@ def consent_routes(settings, store, provider) -> "list[Route]":
         state_key = str(form.get("state_key") or "")
         supplied = str(form.get("passphrase") or "")
         ip = _source_ip(request)
+        bucket = _lockout_bucket(ip)               # an IPv6 caller is its /64, see above
 
-        if _too_many_failures(ip):
+        if _too_many_failures(bucket):
             log.warning("consent rate limit hit for %s", ip)
             return HTMLResponse("<h1>Too many attempts. Try again later.</h1>",
                                 status_code=429, headers=CONSENT_HEADERS)
@@ -203,16 +227,19 @@ def consent_routes(settings, store, provider) -> "list[Route]":
         if pending is None:
             return _expired()
 
-        if not hmac.compare_digest(supplied.encode("utf-8"), settings.passphrase.encode("utf-8")):
+        # Digests, not the raw strings: compare_digest returns early on unequal lengths,
+        # which would hand a guesser the passphrase's byte length.
+        if not hmac.compare_digest(hashlib.sha256(supplied.encode("utf-8")).digest(),
+                                   hashlib.sha256(settings.passphrase.encode("utf-8")).digest()):
             # The pending record is deliberately NOT consumed: a typo must not cost the
             # user the 10-minute window.
             store.put_pending(state_key, pending)
-            _record_failure(ip)
+            _record_failure(bucket)
             await anyio.sleep(WRONG_PASSPHRASE_DELAY_S)
             log.warning("wrong consent passphrase from %s", ip)
             return _page(pending, state_key, "Incorrect passphrase.", 401)
 
-        _clear_failures(ip)                        # the record above was popped: single use
+        _clear_failures(bucket)                      # the record above was popped: single use
         code = provider.complete_consent(pending)
         params = {"code": code, "iss": settings.issuer}    # iss: RFC 9207
         if pending.get("client_state"):

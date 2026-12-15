@@ -22,10 +22,7 @@ sudo /opt/ai-memory/venv/bin/pip install '/tmp/ai_memory_system-1.4.0-py3-none-a
 **Install from a locally built wheel, not from an index.** `pip install
 'ai-memory-system[mcp-front]'` — which this section used to say — cannot work. The
 distribution has never been published to PyPI (`pypi.org/pypi/ai-memory-system` returns
-`404`), and `ai_memory_front/` is not in the public repository at all: it is private-only
-after v1.4.0, so even a source install from `origin/master` would silently lack the very
-package this section is installing. Build the wheel on a box that has the private checkout,
-then copy it across:
+`404`). Build the wheel from a checkout of this repository, then copy it across:
 
 ```bash
 # on the home box, from the repo root
